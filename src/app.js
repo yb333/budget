@@ -3276,9 +3276,11 @@ function renderNow() {
     '<div class="chart-box" style="height:320px;margin-top:4px"><canvas id="monthlyChart"></canvas></div><div class="muted" id="chartHint" style="margin-top:6px"></div>' + backtestHtml(c), false));
   $('#detailCards').innerHTML = cards.join('');
   const ch = $('#chartHint');
+  // v1.22：图下写清柱子怎么叠、灰色虚线是什么（用户看不懂「平均节奏」）
+  const chartNote = '柱子 = 那个月花的钱，<b>PO 在下、OD 在上</b>；深色是实际，浅色是预测 / 估算。灰色虚线 = 全年规划 ÷ 12（每个月都花这么多，年底正好花完 100%）。';
   if (ch) ch.innerHTML = (c.snap && c.snaps.length < 2)
-    ? 'ℹ️ OD 月度柱需要<b>至少两次导入</b>才有（相邻执行表快照的差值）；当前仅 1 次导入，OD 月均按「累计执行 ÷ 已过月数」估算（' + fmtCny(c.odAvg) + '/月），下次导入后自动校准。累计执行率一个点 = 一份执行表快照。'
-    : 'ℹ️ 累计执行率一个点 = 一份执行表快照（执行表的口径是「1-上月执行」）；虚线是推到年底的预计。';
+    ? 'ℹ️ OD 月度柱需要<b>至少两次导入</b>才有（相邻执行表快照的差值）；当前仅 1 次导入，OD 月均按「累计执行 ÷ 已过月数」估算（' + fmtCny(c.odAvg) + '/月），下次导入后自动校准。累计执行率一个点 = 一份执行表快照。' + chartNote
+    : 'ℹ️ ' + chartNote + '累计执行率一个点 = 一份执行表快照（执行表的口径是「1-上月执行」）；紫色虚线是推到年底的预计。';
   /* 图在折叠块里：折着的时候画布尺寸是 0，展开时才画（见 drawFold）；展开着的现在就画 */
   ['poSplit', 'poWallet', 'm'].forEach(k => { if (charts[k]) { charts[k].destroy(); charts[k] = null; } });
   chartTodo = { po: chartTodoParts(c, d), month: c };
@@ -3420,13 +3422,15 @@ function drawChart(c) {
     data: {
       labels,
       datasets: [
-        { label: 'PO 实际', data: poA, backgroundColor: '#3b6ef5', stack: 'a', borderRadius: 3 },
-        { label: 'OD 实际', data: odA, backgroundColor: '#0d9488', stack: 'a', borderRadius: 3 },
-        { label: 'PO 预测', data: poF, backgroundColor: '#a8bff9', stack: 'b', borderRadius: 3 },
-        { label: 'OD 估算', data: odF, backgroundColor: '#8fd6cf', stack: 'b', borderRadius: 3 },
-        { label: '平均节奏', data: labels.map(() => pace), type: 'line', borderColor: '#98a1b3', borderDash: [6, 4], pointRadius: 0, borderWidth: 2 },
-        { label: '加权目标', data: tgt, type: 'line', yAxisID: 'y1', borderColor: '#18a058', borderDash: [2, 4], pointRadius: 0, borderWidth: 1.5 },
-        { label: '预计年底', data: cumFc, type: 'line', yAxisID: 'y1', borderColor: '#7c5cd6', borderDash: [5, 4], pointBackgroundColor: '#7c5cd6', pointRadius: ctx => ctx.dataIndex === 12 ? 5 : 0, borderWidth: 2, spanGaps: true },
+        // 每月一根柱子（PO 在下、OD 在上）：实际和预测不会在同一个月同时有值（实际 = 数据截止月之前，预测 / 估算 = 当前月起），所以并在一组
+        { label: 'PO 实际', data: poA, backgroundColor: '#3b6ef5', borderRadius: 3 },
+        { label: 'OD 实际', data: odA, backgroundColor: '#0d9488', borderRadius: 3 },
+        { label: 'PO 预测', data: poF, backgroundColor: '#a8bff9', borderRadius: 3 },
+        { label: 'OD 估算', data: odF, backgroundColor: '#8fd6cf', borderRadius: 3 },
+        // 折线的图例色块也用自己的颜色（不设 backgroundColor 时四条线在图例里都是灰的）
+        { label: '均匀花完规划，每月 ' + fmtWan(pace), data: labels.map(() => pace), type: 'line', borderColor: '#98a1b3', backgroundColor: '#98a1b3', borderDash: [6, 4], pointRadius: 0, borderWidth: 2 },
+        { label: '加权目标', data: tgt, type: 'line', yAxisID: 'y1', borderColor: '#18a058', backgroundColor: '#18a058', borderDash: [2, 4], pointRadius: 0, borderWidth: 1.5 },
+        { label: '预计年底', data: cumFc, type: 'line', yAxisID: 'y1', borderColor: '#7c5cd6', backgroundColor: '#7c5cd6', borderDash: [5, 4], pointBackgroundColor: '#7c5cd6', pointRadius: ctx => ctx.dataIndex === 12 ? 5 : 0, borderWidth: 2, spanGaps: true },
         { label: '累计执行率', data: cum, type: 'line', yAxisID: 'y1', borderColor: '#1c2333', backgroundColor: '#1c2333', pointRadius: 4, pointHoverRadius: 5, borderWidth: 2, spanGaps: false }
       ]
     },
@@ -3435,8 +3439,9 @@ function drawChart(c) {
       interaction: { mode: 'index', intersect: false },
       layout: { padding: { left: 6, right: 4 } },
       scales: {
-        x: { stacked: false, grid: { display: false } },
-        y: { stacked: false, position: 'left', ticks: { callback: v => v >= 10000 ? (v / 10000) + '万' : v } },
+        // v1.22：坐标轴要开堆叠，柱子才会叠起来。没开时 PO 和 OD 画在同一个位置、PO 压在上面，OD 的柱子一直看不见（从第一版起）
+        x: { stacked: true, grid: { display: false } },
+        y: { stacked: true, position: 'left', ticks: { callback: v => v >= 10000 ? (v / 10000) + '万' : v } },
         y1: { stacked: false, position: 'right', min: 0, max: yMax, grid: { display: false }, ticks: { callback: v => Math.round(v * 100) + '%' } }
       },
       plugins: {
