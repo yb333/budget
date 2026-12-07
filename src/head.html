@@ -100,10 +100,35 @@ main{padding:18px 24px 40px;max-width:1440px;margin:0 auto}
 .po-chart-title{font-size:12px;font-weight:600;color:var(--muted);margin-bottom:2px}
 @media(max-width:1100px){.po-charts{grid-template-columns:1fr}}
 /* ===== 首页：待办 / 执行率 / 提醒 ===== */
-.hero{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:16px;margin-top:16px}
-.hero .card{margin-top:0}
-@media(max-width:1100px){.hero{grid-template-columns:1fr}}
-#tab-now.no-data .hero,#tab-now.no-data #poDecisionCard,#tab-now.no-data #srcCard,#tab-now.no-data #foldCard{display:none}
+.ov-head{font-size:14px;line-height:1.65}
+.ov-head .v-lab{font-weight:700;margin-right:8px}
+#overviewCard{padding:12px 18px}
+#overviewCard.v-ok{border-left-color:var(--green)} #overviewCard.v-warn{border-left-color:var(--amber)} #overviewCard.v-bad{border-left-color:var(--red)}
+#overviewCard.v-ok .ov-head b{color:var(--green)} #overviewCard.v-warn .ov-head b{color:var(--amber)} #overviewCard.v-bad .ov-head b{color:var(--red)}
+.ov-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:8px}
+@media(max-width:1100px){.ov-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.ov-tile{border:1px solid var(--line);border-radius:10px;padding:8px 12px;min-width:0;cursor:pointer;background:#fbfcfe}
+.ov-tile:hover{border-color:var(--blue);background:var(--blue-bg)}
+.ov-top{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+.ov-top .lab{font-size:12px;color:var(--muted)}
+.ov-top .go{font-size:11px;color:var(--blue);white-space:nowrap}
+.ov-val{font-size:19px;font-weight:700;line-height:1.35;margin:2px 0;font-variant-numeric:tabular-nums}
+.ov-sub{font-size:12px;color:var(--muted);line-height:1.55}
+.ov-sub b,.ov-val b{color:var(--text)}
+.fold.dcard{border:1px solid var(--line);border-radius:12px;padding:6px 18px;margin-top:12px;background:#fff}
+.fold.dcard[open]{padding-bottom:10px}
+.fold.mini{margin-top:2px}
+.fold.mini>summary{font-size:12px;font-weight:400}
+.tbl-po th,.tbl-po td{padding-top:4px;padding-bottom:4px}
+.todo-grid{display:grid;grid-auto-flow:column;grid-template-columns:1fr 1fr;column-gap:36px}
+@media(max-width:1100px){.todo-grid{display:block}}
+.cfg-fold{margin-top:6px;border-top:1px solid var(--line);padding-top:6px}
+.cfg-fold>summary{cursor:pointer;font-size:12px;color:var(--muted);line-height:1.6}
+.cfg-fold[open]>summary{margin-bottom:2px}
+.stag{margin-left:12px;font-size:12px;white-space:nowrap;cursor:pointer}
+.stag.red{color:var(--red)} .stag.amber{color:var(--amber)} .stag.info{color:var(--gray)}
+.stag:hover{text-decoration:underline}
+#tab-now.no-data #overviewCard,#tab-now.no-data #todoCard,#tab-now.no-data #poCard,#tab-now.no-data #detailCards{display:none}
 .lnk{color:var(--blue);cursor:pointer;font-size:12px;white-space:nowrap}
 .lnk:hover{text-decoration:underline}
 .sub{font-size:11px;color:var(--muted);font-weight:400;line-height:1.5}
@@ -188,7 +213,7 @@ main{padding:18px 24px 40px;max-width:1440px;margin:0 auto}
 .tbl-health tr.ok{display:none} .tbl-health.open tr.ok{display:table-row}
 .tbl-health tr.fold-row td{color:var(--blue);cursor:pointer;font-size:12px;padding:5px 8px}
 .bad{color:var(--red)} .warn{color:var(--amber)}
-#opsPo,#opsOd,#opsYear,#opsSim,#srcCard,#foldChecks,#foldMonth,#teamCard{scroll-margin-top:112px}
+#opsPo,#opsOd,#opsYear,#opsSim,#srcHealth,#moneyCard,#foldChecks,#reviewCard,#teamCard{scroll-margin-top:112px}
 /* ===== 预算来源页 / PO 台账 ===== */
 .sec-title{font-size:14px;font-weight:600;margin:18px 0 6px;display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px}
 .tbl-health.full{max-width:none}
@@ -317,24 +342,14 @@ td.ops{white-space:nowrap;text-align:right}
 </div>
 <main>
   <section id="tab-now" class="tab-panel active">
-    <div id="verdictBox"></div>
     <div id="onboard"></div>
     <div class="summary-bar" id="summaryBar"></div>
     <div id="newYearBox"></div>
     <div id="importChanges"></div>
-    <div class="hero">
-      <div class="card"><div class="card-title">本期待办 <span class="card-sub" id="todoSub"></span></div><div id="nowTodo"></div></div>
-      <div class="card"><div class="card-title">执行率 <span class="card-sub">年底考核 · 从现在推到 12 月 31 日</span></div><div id="nowRate"></div></div>
-    </div>
-    <div class="card" id="poDecisionCard" style="border-left:4px solid var(--blue)">
-      <div class="card-title">本周期操作 <span class="card-sub" id="poDecisionSub"></span></div>
-      <div id="poDecisionBox"></div>
-    </div>
-    <div class="card" id="srcCard">
-      <div class="card-title">来源健康度 <span class="card-sub">有问题的排在前面、直接展开；达标和不考核的折在下面</span></div>
-      <div id="srcHealth"></div>
-    </div>
-    <div class="card" id="foldCard"><div id="nowFolds"></div></div>
+    <div class="card" id="overviewCard" style="border-left:4px solid var(--blue)"><div id="overview"></div></div>
+    <div class="card" id="todoCard"><div class="card-title">待办 <span class="card-sub" id="todoSub"></span></div><div id="nowTodo"></div></div>
+    <div class="card" id="poCard"><div class="card-title">下 PO <span class="card-sub" id="poHomeSub"></span></div><div id="poBox"></div></div>
+    <div id="detailCards"></div>
   </section>
   <section id="tab-budget" class="tab-panel">
     <div class="card">
