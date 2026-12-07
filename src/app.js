@@ -1459,6 +1459,33 @@ function calc() {
   // 无差值历史（仅一次导入）时：OD 累计执行 ÷ 已过月数（快照月-1，执行表口径为 1-上月）估算月均
   const odMonths = snaps.length ? Math.max(+(snaps[snaps.length - 1].date.slice(5, 7)) - 1, 1) : 1;
   const odAvg = normalDeltas.length ? sum(normalDeltas) / normalDeltas.length : (odExec > 0 ? odExec / odMonths : 0);
+  /* ---- OD 执行记录（用户 2026-12-07）：相邻两次导入的执行表差值，按花钱项目、预算项分开——每个月底的 OD 实际扣了多少、从哪个项目、哪些预算项出的。
+     归月：后一份快照是 M 月导的，差额就是 M-1 月底那笔（和上面 odMonthly 同一个口径）。两次导入隔了不止一个月时，中间几个月的扣减合在一起（span 标出来）。
+     第一份快照只有累计数，记在 first 里。执行表慢一个月：当月月底那笔要到下月导出才看得到 ---- */
+  const odHist = { first: null, rows: [] };
+  {
+    const live = c => excl.indexOf(c) < 0 && !specialSet.has(c);
+    const cellOf = (s, pk, c) => { const b = s.byProject ? s.byProject[pk] : null, o = b ? b[c] : null; return o ? ((o.od || {}).exec || 0) : 0; };
+    const moOf = date => { const mo = +String(date || '').slice(5, 7) - 1; return mo === 0 ? 12 : mo; };
+    let prev = null, prevTot = 0;
+    snaps.forEach(s => {
+      const tot = sum(Object.entries(s.rows), ([c, r]) => live(c) ? (r.od.exec || 0) : 0);
+      if (!prev) {
+        const byCode = {}, byProj = {};
+        Object.entries(s.rows).forEach(([c, r]) => { if (live(c) && Math.abs(r.od.exec || 0) > 500) byCode[c] = r.od.exec; });
+        Object.keys(s.byProject || {}).forEach(pk => Object.keys(s.byProject[pk]).forEach(c => { const v = cellOf(s, pk, c); if (Math.abs(v) > 500) byProj[pk] = (byProj[pk] || 0) + v; }));
+        if (tot > 500) odHist.first = { date: s.date, mo: moOf(s.date), total: tot, byCode, byProj };
+      } else {
+        const byCode = {}, byProj = {}, cs = new Set(Object.keys(s.rows).concat(Object.keys(prev.rows)));
+        cs.forEach(c => { if (!live(c)) return; const v = ((s.rows[c] || {}).od || {}).exec || 0, v0 = ((prev.rows[c] || {}).od || {}).exec || 0, d = v - v0; if (Math.abs(d) > 500) byCode[c] = d; });
+        const pks = new Set(Object.keys(s.byProject || {}).concat(Object.keys(prev.byProject || {})));
+        pks.forEach(pk => { const u = new Set(Object.keys((s.byProject || {})[pk] || {}).concat(Object.keys((prev.byProject || {})[pk] || {}))); u.forEach(c => { const d = cellOf(s, pk, c) - cellOf(prev, pk, c); if (Math.abs(d) > 500) byProj[pk] = (byProj[pk] || 0) + d; }); });
+        const mo = moOf(s.date), gap = ((mo - moOf(prev.date)) + 12) % 12 || 1;
+        if (Object.keys(byCode).length) odHist.rows.push({ mo, date: s.date, prevDate: prev.date, total: tot - prevTot, byCode, byProj, span: gap });
+      }
+      prev = s; prevTot = tot;
+    });
+  }
 
   /* ---- 团队需求：消耗 =（日额 × 工作日 + 上线周加班）× 出勤系数；建议金额 = 消耗 + 安全垫 ----
      没有团队配置时退回历史：近 3 月实际月均 × 按工作日折算（B 主 A 兜底）。
@@ -1604,6 +1631,7 @@ function calc() {
   // 填了就以它为准，平时每个月的扣减还是按配置算；清空就回到按人数测算。人数后来变了由用户自己改
   const odYE = +(m.odYearEnd || 0) > 0 ? +m.odYearEnd : 0;
   const odNeed = mo => (mo === 12 && odYE) ? odYE : (hasOdCfg ? odDeduct(mo) : odBase * odMult(mo));
+  odHist.rows.forEach(h => { h.theory = 0; for (let k = h.mo - h.span + 1; k <= h.mo; k++) if (k >= 1) h.theory += odNeed(k); });   // 往月"按人数测算应扣多少"（几次导入隔了多笔时是这几笔的合计），和实际放在一起看
   const odEst = {}, poEst = {};
   if (started) for (let mo = curM; mo <= 12; mo++) { odEst[mo] = odNeed(mo); poEst[mo] = mo === asOf ? curWillExec : (mo > asOf ? needPo(mo) : 0); }
   const odFuture = sum(Object.entries(odEst), ([mo, v]) => +mo >= curM ? v : 0);
@@ -2196,23 +2224,36 @@ shortList.forEach(x => { const r = srcRows.find(y => y.code === x.code && y.decN
     const d = a - b;
     if (Math.abs(d) > Math.max(1000, b * 0.02)) checks.push({ code: c, name: snap.rows[c].name, poSum: a, execSum: b, diff: d });
   });
+  // 授予流水 对 执行表（用户 2026-12-07 指出：原来只拿 IT外包「本年度授予」比，一有 OD 额度就报不符）。现在两边都把 OD 算进来：
+  //   流水 = 每个预算项各行的 外包人力 + 人力外包(OD) 之和（含往年结转、收回；调拨一行一正一负、合计为 0，只是在两种费用之间挪）
+  //   表   = 执行表的「可用预算」（IT外包 + OD；可用预算 = 以前年度授予未结算 + 本年度授予）
+  //   不用合计费用：有的导出里它含自有人力。没有平台流水时才用早期手工录入的授予流水（只有本年度 IT外包）
   const grantChecks = [];
   if (snap) {
     const logs = {};
     state.grantLogs.filter(g => inYear(g.date, Y)).forEach(g => { if (g.code) logs[g.code] = (logs[g.code] || 0) + (g.amountCny || 0); });
-    const gImp = {};   // 平台导出的授予流水（数据集里的预算授予文件）：本年度授予合计，有它时以它为准
-    Object.values((state.grantData || {}).byProject || {}).forEach(g => (g.rows || []).forEach(r => { if (!/以前年度/.test(r.note)) gImp[r.code] = (gImp[r.code] || 0) + (r.total || r.itw + r.od); }));
-    codes.forEach(c => { if (gImp[c] != null) logs[c] = gImp[c]; });
+    const gImp = {}, gItw = {}, gOd = {};
+    Object.values((state.grantData || {}).byProject || {}).forEach(g => (g.rows || []).forEach(r => {
+      if (!r.code) return;
+      const v = ((r.itw || 0) + (r.od || 0)) || (r.total || 0);
+      gImp[r.code] = (gImp[r.code] || 0) + v; gItw[r.code] = (gItw[r.code] || 0) + (r.itw || 0); gOd[r.code] = (gOd[r.code] || 0) + (r.od || 0);
+    }));
     codes.forEach(c => {
-      const b = snap.rows[c].itw.granted || 0;
-      if (logs[c] != null && Math.abs(logs[c] - b) > Math.max(1000, b * 0.02)) grantChecks.push({ code: c, name: snap.rows[c].name, logSum: logs[c], granted: b });
+      const row = snap.rows[c];
+      if (gImp[c] != null) {
+        const a = gImp[c], b = (row.itw.avail || 0) + (row.od.avail || 0);
+        if (Math.abs(a - b) > Math.max(1000, Math.abs(b) * 0.02)) grantChecks.push({ code: c, name: row.name, logSum: a, granted: b, parts: { itw: [gItw[c], row.itw.avail || 0], od: [gOd[c], row.od.avail || 0] } });
+      } else if (logs[c] != null) {
+        const b = row.itw.granted || 0;
+        if (Math.abs(logs[c] - b) > Math.max(1000, b * 0.02)) grantChecks.push({ code: c, name: row.name, logSum: logs[c], granted: b });
+      }
     });
   }
 
   return {
     Y, fx, snaps, snap, po, poList, excluded: excl, codes, per, plansY, unmatched, planCnyTotal, poDecision, itwExec, odExec, execTotal, execRate, weightedTarget,
     timeProg, curM, poMonthlyAct, poMonthlyFc, poActByCode, poFrozen, poReturn, openCnt,
-    odMonthly, odAvg, odEst, odFuture, poFuture, poEst, forecastEnd, forecastRate,
+    odMonthly, odHist, odAvg, odEst, odFuture, poFuture, poEst, forecastEnd, forecastRate,
     grantProg, checks, grantChecks, availTotal, remainTotal, itwFc,
     poExcludedRows, poExclAct, poExclActByCode, poExclWill, poExclFrozen, poExclAgg, poExclWillM,
     odYearEnd: { manual: odYE, formula: hasOdCfg ? odDeduct(12) : odBase * odMult(12) },   // 年终清算：用户测算的总额（0 = 没填）和按人数测算的数
@@ -2408,7 +2449,7 @@ function buildAgenda(c, d, m) {
     if (d.yearEnd && O.excessOd > 10000) notes.push(['amber', '多余 OD 额度', 'OD 额度多于到年底的扣减，多出 <b>' + fmtCny(O.excessOd) + '</b>，年底前调回 IT外包，否则花不掉', 'opsOd']);
   }
   if (c.checks.length) notes.push(['red', '两表不符', 'PO 明细汇总与执行表有 <b>' + c.checks.length + '</b> 项对不上（最大差额 ' + fmtCny(Math.max(...c.checks.map(k => Math.abs(k.diff)))) + '）', 'foldChecks']);
-  if (c.grantChecks.length) notes.push(['amber', '授予流水对不上', '平台导出的授予流水与执行表「本年度授予」有 <b>' + c.grantChecks.length + '</b> 项不符', 'foldChecks']);
+  if (c.grantChecks.length) notes.push(['amber', '授予流水对不上', '平台导出的授予流水（外包人力 + 人力外包(OD) 的合计）与执行表「可用预算」（IT外包 + OD）有 <b>' + c.grantChecks.length + '</b> 项不符', 'foldChecks']);
   if (d && c.dataAhead) notes.push(['info', '数据比电脑时间超前', '平台导出里已经把 ' + c.dataAsOf + ' 月当成当月，电脑时间还是 ' + c.curM + ' 月。按电脑时间算的话，下月的 PO 还没开始执行——如果系统因此认错了下月的 PO，先把电脑时间核对一下，或等过了月底再导']);
   if (d && d.poNoFc.length) notes.push(['amber', '有 PO 认不出属于哪个月', d.poNoFc.map(g => '<b>' + esc(g.poNo) + '</b>（' + esc(g.name) + ' ' + fmtCny(g.amount) + (g.start ? '，' + esc(g.start) + (g.end ? ' ~ ' + esc(g.end) : '') : '') + '）').join('、') + '：有金额，但没有任何月度执行 / 预测金额——如果这是 12 月的 PO，系统没法把它算成「已下」。请到平台上核对这张 PO 的月度金额，重新导出 PO 明细', 'opsPo']);
   c.importNotes.filter(n => n && n.text).forEach(n => notes.push(['amber', '导入提醒', esc(n.text)]));
@@ -2674,6 +2715,31 @@ function renderOps(c, d, m) {
   const odRows = [];
   if (O.curNeed > 0) odRows.push(odRow({ mo: c.curM, need: O.curNeed, anchor: O.anchorCur, usedAnchor: O.curUsed, xferWallets: O.curWallets, refundPast: O.curRefundPast, refundCur: 0, otherProj: O.curOtherProj, left: O.curShort, temp: O.curTemp, tempHc: O.curTempHc }));
   O.plans.forEach(p => odRows.push(odRow(p)));
+  // 往月的实际（用户 2026-12-07）：执行表相邻两次导入的差，按花钱项目、预算项分开，和往后的预测放在同一张表里
+  const odPastRows = (() => {
+    const H = c.odHist; if (!H || (!H.first && !H.rows.length)) return [];
+    const projTxt = byP => c.hasProj ? Object.keys(byP).map(pk => '<b>' + esc(pk) + '</b> ' + fmtCny(byP[pk])).join('、') : '';
+    const codeTxt = byC => Object.keys(byC).map(cd => esc(decName({ code: cd })) + ' ' + fmtCny(byC[cd])).join('、');
+    const out = [];
+    if (H.first) out.push('<tr class="past"><td><b>更早</b></td><td>第一份快照（' + esc(H.first.date.slice(5)) + '）里的累计</td><td class="num"><b>' + fmtCny(H.first.total) + '</b><div class="sub">到 ' + H.first.mo + ' 月的实际</div></td><td>' + projTxt(H.first.byProj) + '</td><td>' + codeTxt(H.first.byCode) + '</td><td><span class="tag t-gray">已扣</span></td></tr>');
+    H.rows.forEach(h => {
+      const t = h.theory || 0, same = t > 500 && Math.abs(h.total - t) <= Math.max(500, t * 0.05);
+      out.push('<tr class="past"><td><b>' + h.mo + ' 月底</b></td><td>' + (h.span > 1 ? (h.mo - h.span + 1) + ' 月底 ～ ' + h.mo + ' 月底的 ' + h.span + ' 笔' : odWhatOf(h.mo)) + '</td>' +
+        '<td class="num"><b>' + fmtCny(h.total) + '</b>' + (t > 500 ? '<div class="sub">测算 ' + fmtCny(t) + (same ? '，持平' : '，实际' + (h.total > t ? '多 ' : '少 ') + fmtPct(Math.abs(h.total - t) / t)) + '</div>' : '') + '</td>' +
+        '<td>' + projTxt(h.byProj) + '</td><td>' + codeTxt(h.byCode) + '</td>' +
+        '<td>' + (h.span > 1 ? '<span class="tag t-amber" title="' + esc(h.prevDate + ' → ' + h.date) + '">两次导入之间隔了 ' + h.span + ' 个月，合在一起</span>' : h.total < 0 ? '<span class="tag t-amber">有冲回</span>' : '<span class="tag t-green">✓ 已扣</span>') + '</td></tr>');
+    });
+    return out;
+  })();
+  odRows.unshift(...odPastRows);
+  const odHistLine = (() => {
+    const H = c.odHist; if (!H || !odPastRows.length) return '';
+    const all = (H.first ? [H.first] : []).concat(H.rows), done = sum(all, h => h.total), byP = {};
+    all.forEach(h => Object.keys(h.byProj).forEach(pk => { byP[pk] = (byP[pk] || 0) + h.byProj[pk]; }));
+    const left = O.curNeed + O.futureNeed;
+    return '<div class="ins-sub">今年 OD 已扣 <b>' + fmtCny(done) + '</b>' + (Object.keys(byP).length ? '（' + Object.keys(byP).map(pk => esc(pk) + ' 出 ' + fmtCny(byP[pk])).join('、') + '）' : '') +
+      (left > 500 ? '，当月到年底还要扣 <b>' + fmtCny(left) + '</b>（测算）' : '') + '。往月的是执行表相邻两次导入的差；当月月底那笔要到下月导出才看得到</div>';
+  })();
   const curSplit = O.curOtherProj.length > 0;
   const lateSum = sum(O.lateRefund, p => p.refundCur);
   const odSum = (O.curShort > 0.5 ? '<span style="color:var(--red)">本月缺 <b>' + fmtCny(O.curShort) + '</b>，没有钱扣</span>' : O.curNeed > 0 ? (O.curXferAll > 0.5 ? '本月要调 <b>' + fmtCny(O.curXferAll) + '</b>' : '本月 ✓ ' + (c.hasProj ? '挂在 ' + esc(O.anchorCur) + '，钱够' : '钱够，不用调')) : '本月没有扣减') +
@@ -2683,8 +2749,8 @@ function renderOps(c, d, m) {
       '（算到 ' + odLabelOf(O).replace(/（(.*)）$/, '，$1') + '）' : '');
   const an = p => (c.hasProj ? ' OD 挂的 <b>' + esc(p) + '</b> ' : '');
   html += foldHtml('opsOd', '② OD 怎么挂：' + odSum,
-    '<div class="tbl-wrap" style="margin-top:6px"><table class="tbl tbl-od"><thead><tr><th>时间</th><th>扣什么</th><th class="num">要扣</th><th>挂在哪个项目</th><th>从哪些预算项出</th><th>状态</th></tr></thead><tbody>' + odRows.join('') + '</tbody></table></div>' +
-    (lateSum > 500 ? '<div class="ins-sub warn" style="margin-top:6px">⚠ 时间很紧：年终清算里有 <b>' + fmtCny(lateSum) + '</b> 要等 11 月 PO 多下的部分验收返还（12 月下旬才到账）。赶得上 12 月 31 日的清算，但验收一拖过年底，这笔就没有钱扣。想稳一点：把往月 PO 的验收提到 11 月 20 日下 12 月 PO 之前（返还的钱直接进 12 月的 PO，不用靠 OD 花），或让 12 月的 PO 少从这些来源拿。</div>' : '') +
+    odHistLine + '<div class="tbl-wrap" style="margin-top:6px"><table class="tbl tbl-od"><thead><tr><th>时间</th><th>扣什么</th><th class="num">' + (odPastRows.length ? '金额<div class="sub">往月是实际 · 当月起是测算</div>' : '要扣') + '</th><th>挂在哪个项目</th><th>从哪些预算项出</th><th>状态</th></tr></thead><tbody>' + odRows.join('') + '</tbody></table></div>' +
+    (lateSum > 500? '<div class="ins-sub warn" style="margin-top:6px">⚠ 时间很紧：年终清算里有 <b>' + fmtCny(lateSum) + '</b> 要等 11 月 PO 多下的部分验收返还（12 月下旬才到账）。赶得上 12 月 31 日的清算，但验收一拖过年底，这笔就没有钱扣。想稳一点：把往月 PO 的验收提到 11 月 20 日下 12 月 PO 之前（返还的钱直接进 12 月的 PO，不用靠 OD 花），或让 12 月的 PO 少从这些来源拿。</div>' : '') +
     (O.quotaOutside > 0.5 ? '<div class="ins-sub">不在' + an(O.anchorNext) + '里的 OD 额度还有 <b>' + fmtCny(O.quotaOutside) + '</b>' +
       (P && P.odBackTotal > 0.5 ? '：本次 PO 已安排从里面调回 ' + fmtCny(P.odBackTotal) + ' 到 IT外包（见比例表里标〔〕的预算项）' + (O.quotaOutside - P.odBackTotal > 0.5 ? '，剩下的 ' + fmtCny(O.quotaOutside - P.odBackTotal) + ' 这次用不上' : '') : '：这次 PO 用不上它，后面的 OD 扣减也用不到——下 1 月 PO 时再调回 IT外包') + '</div>' : '') +
     (O.excessOd > 10000 ? '<div class="ins-sub warn">多出 ' + fmtCny(O.excessOd) + ' 的 OD 额度年底前调回 IT外包，否则花不掉</div>' : '') +
@@ -3160,12 +3226,12 @@ function renderNow() {
 
   /* ---- 折起来的明细：逐月图 · 数据校验 · 建议 vs 实际 ---- */
   const ckHtml = (!c.snap || !c.po) ? '<div class="empty">导入 PO 明细 + 执行表后自动交叉校验。</div>' :
-    '<table class="cons-table"><tr><td>PO 明细已执行合计（≤' + (c.po.asOf - 1) + ' 月）</td><td>vs 执行表 IT外包 1-上月执行</td></tr></table>' +
+    '<table class="cons-table"><tr><td>PO 明细已执行合计（≤' + (c.po.asOf - 1) + ' 月）</td><td>vs 执行表 IT外包 1-上月执行</td></tr><tr><td>授予流水（外包人力 + 人力外包(OD)）</td><td>vs 执行表可用预算（IT外包 + OD）</td></tr></table>' +
     (c.checks.length === 0 ? '<div class="cons-diff ok">✓ 两表一致</div>'
       : '<div class="cons-diff warn">⚠️ ' + c.checks.length + ' 个预算来源两表不符：</div>' +
       '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>预算来源</th><th class="num">PO明细汇总</th><th class="num">执行表</th><th class="num">差额</th></tr></thead><tbody>' +
       c.checks.map(k => '<tr><td>' + esc(k.name) + ' [' + esc(k.code) + ']</td><td class="num">' + fmtCny(k.poSum) + '</td><td class="num">' + fmtCny(k.execSum) + '</td><td class="num">' + fmtCny(k.diff) + '</td></tr>').join('') + '</tbody></table></div>') +
-    (c.grantChecks.length ? '<div class="cons-diff info">ℹ️ 授予流水与执行表「本年度授予」不符：' + c.grantChecks.map(k => esc(k.name) + '（流水 ' + fmtCny(k.logSum) + ' vs 表 ' + fmtCny(k.granted) + '）').join('、') + '</div>' : '');
+    (c.grantChecks.length ? '<div class="cons-diff info">ℹ️ 授予流水与执行表「可用预算」不符（流水 = 外包人力 + 人力外包(OD) 各行的合计，含往年结转；表 = IT外包 + OD 的可用预算）：' + c.grantChecks.map(k => esc(k.name) + '（流水 ' + fmtCny(k.logSum) + ' vs 表 ' + fmtCny(k.granted) + (k.parts ? '；其中 IT外包 流水 ' + fmtCny(k.parts.itw[0]) + ' / 表 ' + fmtCny(k.parts.itw[1]) + '，OD 流水 ' + fmtCny(k.parts.od[0]) + ' / 表 ' + fmtCny(k.parts.od[1]) : '') + '）').join('、') + '</div>' : '');
   $('#nowFolds').innerHTML =
     foldHtml('foldMonth', '逐月消耗与累计执行率', '<div class="chart-box" style="height:320px;margin-top:8px"><canvas id="monthlyChart"></canvas></div><div class="muted" id="chartHint" style="margin-top:6px"></div>', false) +
     ((c.checks.length || c.grantChecks.length) ? foldHtml('foldChecks', '<span style="color:var(--red)">数据校验：' + (c.checks.length ? '两表不符 ' + c.checks.length + ' 项' : '') + (c.checks.length && c.grantChecks.length ? '、' : '') + (c.grantChecks.length ? '授予流水不符 ' + c.grantChecks.length + ' 项' : '') + '</span>', ckHtml, false) : '') +
