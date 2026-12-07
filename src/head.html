@@ -120,15 +120,21 @@ main{padding:18px 24px 40px;max-width:1440px;margin:0 auto}
 .fold.mini{margin-top:2px}
 .fold.mini>summary{font-size:12px;font-weight:400}
 .tbl-po th,.tbl-po td{padding-top:4px;padding-bottom:4px}
-.todo-grid{display:grid;grid-auto-flow:column;grid-template-columns:1fr 1fr;column-gap:36px}
-@media(max-width:1100px){.todo-grid{display:block}}
+.risk-card{border-left:4px solid var(--red)}
+.risk-card .card-title{color:var(--red)}
+.risk-card .todo-title{font-size:14.5px}
+.op-q{line-height:1.7}
+.op-q .yc-k{flex:0 0 124px}
+.tbl-adj{max-width:1000px}
+.tbl-adj th,.tbl-adj td{padding-top:5px;padding-bottom:5px}
+#otherCard>summary .o-sum{color:var(--muted);font-weight:400}
 .cfg-fold{margin-top:6px;border-top:1px solid var(--line);padding-top:6px}
 .cfg-fold>summary{cursor:pointer;font-size:12px;color:var(--muted);line-height:1.6}
 .cfg-fold[open]>summary{margin-bottom:2px}
 .stag{margin-left:12px;font-size:12px;white-space:nowrap;cursor:pointer}
 .stag.red{color:var(--red)} .stag.amber{color:var(--amber)} .stag.info{color:var(--gray)}
 .stag:hover{text-decoration:underline}
-#tab-now.no-data #overviewCard,#tab-now.no-data #todoCard,#tab-now.no-data #poCard,#tab-now.no-data #detailCards{display:none}
+#tab-now.no-data #overviewCard,#tab-now.no-data #riskBox,#tab-now.no-data #poCard,#tab-now.no-data #detailCards{display:none}
 .lnk{color:var(--blue);cursor:pointer;font-size:12px;white-space:nowrap}
 .lnk:hover{text-decoration:underline}
 .sub{font-size:11px;color:var(--muted);font-weight:400;line-height:1.5}
@@ -347,7 +353,7 @@ td.ops{white-space:nowrap;text-align:right}
     <div id="newYearBox"></div>
     <div id="importChanges"></div>
     <div class="card" id="overviewCard" style="border-left:4px solid var(--blue)"><div id="overview"></div></div>
-    <div class="card" id="todoCard"><div class="card-title">待办 <span class="card-sub" id="todoSub"></span></div><div id="nowTodo"></div></div>
+    <div id="riskBox"></div>
     <div class="card" id="poCard"><div class="card-title">下 PO <span class="card-sub" id="poHomeSub"></span></div><div id="poBox"></div></div>
     <div id="detailCards"></div>
   </section>
