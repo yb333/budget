@@ -3276,11 +3276,12 @@ function renderNow() {
     '<div class="chart-box" style="height:320px;margin-top:4px"><canvas id="monthlyChart"></canvas></div><div class="muted" id="chartHint" style="margin-top:6px"></div>' + backtestHtml(c), false));
   $('#detailCards').innerHTML = cards.join('');
   const ch = $('#chartHint');
-  // v1.22：图下写清柱子怎么叠、灰色虚线是什么（用户看不懂「平均节奏」）
-  const chartNote = '柱子 = 那个月花的钱，<b>PO 在下、OD 在上</b>；深色是实际，浅色是预测 / 估算。灰色虚线 = 全年规划 ÷ 12（每个月都花这么多，年底正好花完 100%）。';
+  // 图下写清柱子怎么叠、右轴的线是什么（v1.22）。原来的「平均节奏」线（全年规划 ÷ 12）用户说没意义，v1.23 去掉了
+  const chartNote = '柱子 = 那个月花的钱，<b>PO 在下、OD 在上</b>；深色是实际，浅色是预测 / 估算。';
+  const chartTail = '累计执行率一个点 = 一份执行表快照（执行表的口径是「1-上月执行」）；紫色虚线是推到年底的预计。';
   if (ch) ch.innerHTML = (c.snap && c.snaps.length < 2)
-    ? 'ℹ️ OD 月度柱需要<b>至少两次导入</b>才有（相邻执行表快照的差值）；当前仅 1 次导入，OD 月均按「累计执行 ÷ 已过月数」估算（' + fmtCny(c.odAvg) + '/月），下次导入后自动校准。累计执行率一个点 = 一份执行表快照。' + chartNote
-    : 'ℹ️ ' + chartNote + '累计执行率一个点 = 一份执行表快照（执行表的口径是「1-上月执行」）；紫色虚线是推到年底的预计。';
+    ? 'ℹ️ OD 实际的柱子要<b>至少两次导入</b>才有（相邻两次执行表的差值），现在只有 1 次。' + chartNote + chartTail
+    : 'ℹ️ ' + chartNote + chartTail;
   /* 图在折叠块里：折着的时候画布尺寸是 0，展开时才画（见 drawFold）；展开着的现在就画 */
   ['poSplit', 'poWallet', 'm'].forEach(k => { if (charts[k]) { charts[k].destroy(); charts[k] = null; } });
   chartTodo = { po: chartTodoParts(c, d), month: c };
@@ -3415,7 +3416,6 @@ function drawChart(c) {
   }
   const fc = (c.curM >= 1 && c.curM <= 12 && c.forecastRate != null && lastMo < 12) ? c.forecastRate : null;   // 推到年底的预计：从最后一个实际点画到 12 月
   for (let mo = 1; mo <= 12; mo++) { cum.push(pt[mo] != null ? pt[mo] : null); cumFc.push(fc != null && (mo === lastMo || mo === 12) ? (mo === 12 ? fc : pt[mo]) : null); }
-  const pace = c.planCnyTotal / 12;
   const yMax = barScale(...cum.filter(v => v != null), fc, c.weightedTarget);
   charts.m = new Chart(canvas, {
     type: 'bar',
@@ -3427,8 +3427,7 @@ function drawChart(c) {
         { label: 'OD 实际', data: odA, backgroundColor: '#0d9488', borderRadius: 3 },
         { label: 'PO 预测', data: poF, backgroundColor: '#a8bff9', borderRadius: 3 },
         { label: 'OD 估算', data: odF, backgroundColor: '#8fd6cf', borderRadius: 3 },
-        // 折线的图例色块也用自己的颜色（不设 backgroundColor 时四条线在图例里都是灰的）
-        { label: '均匀花完规划，每月 ' + fmtWan(pace), data: labels.map(() => pace), type: 'line', borderColor: '#98a1b3', backgroundColor: '#98a1b3', borderDash: [6, 4], pointRadius: 0, borderWidth: 2 },
+        // 三条线在图例里各用自己的颜色（不设 backgroundColor 时色块都是灰的，分不清哪条是哪条）
         { label: '加权目标', data: tgt, type: 'line', yAxisID: 'y1', borderColor: '#18a058', backgroundColor: '#18a058', borderDash: [2, 4], pointRadius: 0, borderWidth: 1.5 },
         { label: '预计年底', data: cumFc, type: 'line', yAxisID: 'y1', borderColor: '#7c5cd6', backgroundColor: '#7c5cd6', borderDash: [5, 4], pointBackgroundColor: '#7c5cd6', pointRadius: ctx => ctx.dataIndex === 12 ? 5 : 0, borderWidth: 2, spanGaps: true },
         { label: '累计执行率', data: cum, type: 'line', yAxisID: 'y1', borderColor: '#1c2333', backgroundColor: '#1c2333', pointRadius: 4, pointHoverRadius: 5, borderWidth: 2, spanGaps: false }
