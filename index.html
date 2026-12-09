@@ -47,6 +47,8 @@ main{padding:18px 24px 40px;max-width:1440px;margin:0 auto}
 .tbl .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .tbl tfoot td{font-weight:600;border-top:2px solid var(--line)}
 .tbl-wrap{overflow-x:auto}
+.tbl-scroll{max-height:420px;overflow:auto}   /* 行数多的表在框里滚动，表头固定 */
+.tbl-scroll thead th{position:sticky;top:0;z-index:1;background:var(--card);box-shadow:0 1px 0 var(--line)}
 .st{padding:1px 8px;border-radius:10px;font-size:12px;white-space:nowrap}
 .btn{border:1px solid var(--line);background:#fff;color:var(--text);border-radius:8px;padding:6px 14px;cursor:pointer;font-size:13px}
 .btn:hover{border-color:var(--blue);color:var(--blue)}
@@ -1662,7 +1664,7 @@ const inYear = (d, y) => String(d || '').startsWith(String(y));
 function calc() {
   const Y = curYear();
   const m = yearParams(Y), fx = m.fxRate;
-  const otPeople = Math.max(0, +m.otPeople || 0);                                   // 上线周周末加班的人数（按 1 倍单价计费）
+  const otPeople = Math.max(0, +m.otPeople || 0);                                   // 上线周周末加班的人数（加班那天按双倍工资算）
   const otSkip = String(m.otSkip != null ? m.otSkip : '2,6').split(/[,，、\s]+/).filter(Boolean).map(Number);   // 没有上线的月份
   const plansY = plansOf(Y);
   const byDate = (a, b) => a.date < b.date ? -1 : 1;
@@ -1938,8 +1940,8 @@ function calc() {
 
   /* ---- 团队需求：消耗 =（日额 × 工作日 + 上线周加班）× 出勤系数；建议金额 = 消耗 + 安全垫 ----
      没有团队配置时退回历史：近 3 月实际月均 × 按工作日折算（B 主 A 兜底）。
-     · 加班：上线周的周末加一天，按 1 倍单价计费。每个月都上线，除了参数里填的月份（默认 2 月、6 月）。
-       加班只能换调休（按小时记），所以它不改变全年的钱，只是把消耗在月份之间挪：加班的当月多花，调休的当月少花。
+     · 加班：上线周的周末加一天，加班那天按双倍工资计费（2 倍日单价；用户 2026-12-09 更正，原来按 1 倍算）。每个月都上线，除了参数里填的月份（默认 2 月、6 月）。
+       加班只能换调休（按小时记）：加班当天花 2 倍、之后调休一天省回 1 倍，所以每加一天班全年多花 1 天的钱；消耗在月份之间也有挪动（加班的当月多花、调休的当月少花）。
      · 出勤系数 = 实际 ÷（日额 × 工作日 + 加班），从已记全的月份反推。两种月份各记各的：
          平月（平时有事才休）                        → 最近 3 个已记全的平月（不够就往前一年找）
          春节当月和 1 月（调休到期，大家集中在过年前后休）→ 最近一个有数据的年份里的同类月份
@@ -1950,10 +1952,11 @@ function calc() {
   const poLast3 = poHist.slice(-3);
   const poAvg = poLast3.length ? sum(poLast3, ([, v]) => v) / poLast3.length : 0;
   const poAvgWd = poLast3.length ? sum(poLast3, ([mo]) => workdays(+mo)) / poLast3.length : workdays(Math.max(Math.min(curM, 12), 1));
-  const otCost = (yy, mo) => {   // 这个月上线周加班的钱 = 加班人数 × 这个月的平均日单价（加班人数不超过当时 PO 团队的人数）
+  const OT_RATE = 2;   // 加班那天的工资倍数（用户 2026-12-09：「加班算的是双倍工资，也就是说，我们加班那天是双倍消耗的」）
+  const otCost = (yy, mo) => {   // 这个月上线周加班的钱 = 加班人数 × 这个月的平均日单价 × 倍数（加班人数不超过当时 PO 团队的人数）
     if (!hasPoCfg || otPeople <= 0 || otSkip.indexOf(mo) >= 0) return 0;
     const hc = sum(poGroups, g => hcAt(g, yy, mo)) + sum(virtualAt('po', yy, mo), v => v.headcount) + sum(tempAt('po', yy, mo), v => v.headcount);
-    return hc > 0 ? Math.min(otPeople, hc) / hc * poDailyAt(yy, mo) : 0;
+    return hc > 0 ? Math.min(otPeople, hc) / hc * poDailyAt(yy, mo) * OT_RATE : 0;
   };
   const wdOf = (yy, mo) => { const v = ((((state.years || {})[yy] || {}).workdays) || {})[mo]; return (v != null && v !== '' && !Number.isNaN(+v)) ? +v : wdDefaultY(yy, mo); };   // 那一年那个月的工作日（含手工覆盖）
   const cnyMonth = yy => { const f = LUNAR_FEST[yy]; return f ? +String(f.cny).slice(0, 2) : 2; };   // 春节（正月初一）所在的月
@@ -4170,7 +4173,7 @@ function renderData() {
     const seenM = {};
     const mos = c.team.attN.months.concat(c.team.attJan.months, c.team.attJan.refs, c.team.attCny.months, c.team.attCny.refs).filter(x => { const k = x.yy + '-' + x.mo; if (seenM[k]) return false; seenM[k] = 1; return true; }).sort((a, b) => a.yy - b.yy || a.mo - b.mo);
     need = '<h3 class="sec-title">PO 团队的月度需求怎么来的<span class="muted">　消耗 =（日额 × 工作日 + 上线周加班）× 出勤系数；建议金额 = 消耗 + 安全垫</span></h3>' +
-      '<div class="sum-line">PO 团队 <b>' + hcOf(poT) + '</b> 人 · 日额 <b>' + fmtCny(c.team.poDaily) + '</b>　｜　上线周的周末加班：每场 <b>' + c.team.otPeople + '</b> 人 × 1 天，按 1 倍单价；没有上线的月份：' + (c.team.otSkip.length ? c.team.otSkip.join('、') + ' 月' : '无') +
+      '<div class="sum-line">PO 团队 <b>' + hcOf(poT) + '</b> 人 · 日额 <b>' + fmtCny(c.team.poDaily) + '</b>　｜　上线周的周末加班：每场 <b>' + c.team.otPeople + '</b> 人 × 1 天，按 2 倍单价（双倍工资）；没有上线的月份：' + (c.team.otSkip.length ? c.team.otSkip.join('、') + ' 月' : '无') +
       (PX ? '<br>' + (d.isDec ? '明年 1 月' : PX.nextM + ' 月') + '的建议金额：（日额 ' + fmtCny(PX.daily) + ' × ' + PX.wd + ' 个工作日' + (PX.ot > 0 ? ' ＋ 加班 ' + fmtCny(PX.ot) : '') + '）× 出勤 ' + PX.attend.v.toFixed(3) + ' = ' + fmtCny(PX.expect) + '，加安全垫 ' + fmtCny(PX.cushion) + '（' + (PX.attend.auto ? '半天日额' : '一天日额') + '）= <b>' + fmtCny(PX.need) + '</b>' : '') + '</div>' +
       '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>出勤系数<div class="sub">实际执行 ÷（日额 × 工作日 + 加班）</div></th><th class="num">现在用的值</th><th>来处</th></tr></thead><tbody>' +
       attLine('平月', c.team.attN, '平时有事才休') + attLine('1 月', c.team.attJan, '调休到 1 月作废，大家会休得多一些。默认按平月算，有往年的数才按「相对旁边平月」调整') + attLine('春节当月', c.team.attCny, '同上') + '</tbody></table></div>' +
@@ -4237,7 +4240,7 @@ function renderData() {
     pf('meta-target', '默认执行率目标（%）', m.execRateTarget * 100, '0.5', nDefault ? '没单独设目标的 ' + nDefault + ' 个来源在用它；各来源自己的目标在规划表里设' : '各来源都设了自己的目标，这个现在没人用') +
     pf('meta-bonus', '12 月年终奖扣减（几个月的月均）', m.bonusMonths, '0.5', '年终清算 = 11 月 + 12 月 + 这几个月' + (yeManual ? '；已填了下面的测算，年终清算以它为准' : '')) +
     '<label class="field"><span class="field-label">年终清算预计扣款（按你的测算，元）</span><input id="meta-odyearend" data-param="1" type="number" step="1000" min="0" value="' + (m.odYearEnd || '') + '" placeholder="留空 = 按人数测算"><span class="sub">' + yeHint + '</span></label>' +
-    pf('meta-otpeople', '上线周的周末加班：每场几个人', m.otPeople != null ? m.otPeople : 12, '1', '加班一天按 1 倍单价计入当月；加班只能换调休，所以全年的钱不变，只是把消耗在月份之间挪') +
+    pf('meta-otpeople', '上线周的周末加班：每场几个人', m.otPeople != null ? m.otPeople : 12, '1', '加班那天按 2 倍单价计入当月（双倍工资）；之后调休一天只省回 1 倍，所以每加一天班全年多花 1 天的钱') +
     '<label class="field"><span class="field-label">没有上线的月份</span><input id="meta-otskip" data-param="1" type="text" value="' + esc(c.team.otSkip.join(',')) + '" placeholder="如 2,6"><span class="sub">这些月份没有加班；用逗号隔开</span></label>' +
     pf('meta-attend', '平月的出勤系数（实际数不可信时用它）', m.attendFactor != null ? m.attendFactor : 1, '0.05', '平时有事才休的月份。正常情况下自动从近 3 个平月的实际反推，这里只用在上不了自动的时候') +
     pf('meta-freq', '数据更新提醒（天）', state.meta.updateFreqDays || 14, '1', '超过这么多天没导入平台数据，首页就提醒') +
@@ -4277,7 +4280,7 @@ function renderData() {
         const rs = gRows.filter(r => r.code === code && !/以前年度/.test(r.note));
         return '「' + esc(p.name) + '」已归属 ' + fmtCny(sum(rs.filter(r => attr[r.docNo + '|' + r.code] === p.id), r => r.total || r.itw + r.od)) + ' / 规划 ' + fmtCny(wusdOf(p) * 10000 * m.fxRate);
       }).join('；') + (gRows.some(r => r.code === code && !/以前年度/.test(r.note) && !attr[r.docNo + '|' + r.code]) ? '；<span class="bad">有还没选归属的</span>' : '') + '</div>').join('') : '') +
-      '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>花钱项目</th><th>预算项<div class="sub">系统里的名字</div></th><th>授予单号</th><th>授予人</th><th class="num">IT外包</th><th class="num">OD</th><th>备注</th>' + (merged.length ? '<th>归哪条规划</th>' : '') + '</tr></thead><tbody>' +
+      '<div class="tbl-wrap tbl-scroll"><table class="tbl"><thead><tr><th>花钱项目</th><th>预算项<div class="sub">系统里的名字</div></th><th>授予单号</th><th>授予人</th><th class="num">IT外包</th><th class="num">OD</th><th>备注</th>' + (merged.length ? '<th>归哪条规划</th>' : '') + '</tr></thead><tbody>' +
       gRows.map(r => '<tr><td>' + esc(r.proj || '—') + '</td><td><b>' + esc(r.name || r.code) + '</b><div class="sub muted">' + esc(r.code) + '</div></td><td class="muted">' + esc(r.docNo) + '</td><td class="muted">' + esc(r.by) + '</td><td class="num">' + fmtCny(r.itw) + '</td><td class="num">' + fmtCny(r.od) + '</td><td class="muted">' + esc(r.note) + '</td>' +
         (merged.length ? '<td>' + (merged.indexOf(r.code) >= 0 && !/以前年度/.test(r.note)
           ? '<select data-grantattr="' + esc(r.docNo + '|' + r.code) + '"><option value="">未选</option>' + plansOfCode(r.code).map(p => '<option value="' + esc(p.id) + '"' + (attr[r.docNo + '|' + r.code] === p.id ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('') + '</select>'
