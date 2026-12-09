@@ -2123,7 +2123,7 @@ function calc() {
   // 决策里一律用 decName（系统里的名字；还没到账的来源没有系统名，只能用规划名）；看执行率的地方用规划名，并标出系统里对应哪一项
   srcRows.forEach(r => { r.decName = r.platName || r.name; });
   /* ---- 推演的规则（用户 2026-11-25 定的优先级）----
-     ① 执行率：每个考核来源年底达标（要求 100% 的花完）。所以 PO 和 OD 都先花还有缺口的来源，缺口补齐了才花别的来源；
+     ① 执行率：每个考核来源年底达标（要求 100% 的花完）。所以 PO 和 OD 都先花还有缺口的来源；缺口补齐了，先花今年结项（目标 100%）的钱——它带不到明年（用户 2026-12-09）；然后才花别的来源；
         验收返还的钱只有 OD 这一条路（赶得上 12 月 31 日的年终清算），所以 OD 先花它
      ② OD 尽量只挂在一个花钱项目上（锚定项目，系统选）。为了让 OD 挂得进去，下 PO 时给锚定项目留出足够的 IT外包（预留）——
         但只在"剩下的缺口都能靠常规 OD 补上"时才守；补不上就有缺口的来源先动用预留（执行率优先），届时这部分 OD 挂到别的项目
@@ -2191,7 +2191,7 @@ function calc() {
   const itwFree = (r, pk) => { const w = r.wallets.find(x => x.proj === pk); return w ? Math.max(0, w.itw - (r.usedItw[pk] || 0)) : 0; };
   const poMonths = [];
   const nextDetail = { projs: new Set(), items: [] };
-  // 当月的团队 PO（下个月的）：先花还有缺口的来源（缺口大的优先），缺口都补到了才花别的来源（余量大的优先）。
+  // 当月的团队 PO（下个月的）：先花还有缺口的来源（缺口大的优先），缺口都补到了先花今年结项的（目标 100%，钱带不到明天），然后才是别的来源（余量大的优先）。
   // 先不动锚定项目里留给 OD 的钱——但只在这剩余的缺口都能靠常规 OD 补上时才守；
   // 补不上就有缺口的来源先动用这笔预留（执行率优先），届时那笔 OD 再挂到别的项目
   const allocPoMonth = (mo, det) => {
@@ -2212,7 +2212,7 @@ function calc() {
     };
     const freeRound = strict => {
       po.strict = strict;
-      srcRows.filter(r => r.funds - r.used > 0.5).sort((a, b) => (b.funds - b.used) - (a.funds - a.used)).forEach(r => {
+      srcRows.filter(r => r.funds - r.used > 0.5).sort((a, b) => ((a.closing ? 0 : 1) - (b.closing ? 0 : 1)) || (b.funds - b.used) - (a.funds - a.used)).forEach(r => {   // 今年结项的先花光
         if (left <= 0.5) return;
         const got = take(r, Math.min(r.funds - r.used, left), det, po);
         r.po += got; left -= got; if (det) r.poNext += got;
@@ -2235,11 +2235,16 @@ function calc() {
     pm.funded = pm.need - left;
     if (det) pm.tookReserve = sum(det.items.slice(n0), x => x.fromReserve || 0);   // 动用了锚定项目预留的部分
   };
+  // 今年结项（目标 100%）：钱必须今年花完，带不到明天——所以 OD 和 PO 在「没有缺口的来源」里都先花它（用户 2026-12-09）；
+  // 1 月 PO 一分钱也不从它这里出（见下面 janCap0）
+  srcRows.forEach(r => { const ps = r.assessed && r.plan ? (r.plan.merged ? r.plan.plans : [r.plan]) : []; r.closing = ps.some(p => tgtOf(p) >= 0.9995); });
   // 月底的 OD 扣减：挂在锚定项目，从这些预算项出。顺序就是优先级——
   //   ① 先花还有缺口的来源（缺口大的优先）：年底时先用早到的验收返还（它只有 OD 这一条路），再用已有的 OD 额度，再从 IT外包 调拨，
   //      最后才用 11 月 PO 多下的那部分返还（12 月下旬才到账，时间很紧）；
   //      锚定项目里不够，再去别的项目找有缺口的来源——这部分 OD 就挂在那个项目上
-  //   ② 有缺口的来源都补到了（或没钱可补），才花没缺口的来源：先不考核、没关联规划的，再按余量从大到小；同样先锚定项目、后别的项目
+  //   ② 有缺口的来源都补到了（或没钱可补），先花今年结项的来源（目标 100%）：它的钱带不到明天，手里的全部拿去扣——
+  //      先锚定项目里的，再别的项目；一个来源把三步走完再换下一个（用户 2026-12-09：先把必须今年花的钱都扣减到 OD 这里）
+  //   ③ 最后才花别的没缺口的来源：先不考核、没关联规划的，再按余量从大到小；同样先锚定项目、后别的项目
   //   最后还没着落的 = 没有钱扣
   const odPlan = (amount, anchor, mo) => {
     let left = amount;
@@ -2285,6 +2290,9 @@ function calc() {
     const gapPot = pk => sum(srcRows.filter(r => r.gapLeft > tolOf(r)), r => { const w = r.wallets.find(x => x.proj === pk); if (!w) return 0; return Math.min(r.gapLeft, (mo === 12 ? refundAllAvail(r.code + '|' + pk) : 0) + odAvailOf(r, w) + itwFree(r, pk)); });
     let otherGap = 0;   // 挂到别的项目上的部分里，为还缺口的来源出的（其余是因为挂在的那个项目里的钱不够）
     if (left > 0.5) projList.filter(pk => pk !== anchor && gapPot(pk) > 0.5).sort((a, b) => gapPot(b) - gapPot(a)).forEach(pk => { const l0 = left; run(pk, true); otherGap += l0 - left; });
+    // 今年结项的来源：手里的钱带不到明年，全拿去扣 OD——先锚定项目里的，再别的项目；一个来源把三步走完再换下一个
+    const closingRun = () => [anchor].concat(projList.filter(pk => pk !== anchor)).forEach(pk => srcRows.filter(r => r.closing).sort((a, b) => (b.funds - b.used) - (a.funds - a.used)).forEach(r => [1, 2, 3].forEach(st => { if (left > 0.5) one(r, pk, false, st); })));
+    closingRun();
     if (left > 0.5) run(anchor, false);
     if (left > 0.5) projList.forEach(pk => { if (pk !== anchor) run(pk, false); });
     res.left = Math.max(0, left); res.otherGap = otherGap;
@@ -2326,8 +2334,8 @@ function calc() {
   const leftAllOf = r => sum(r.wallets, w => Math.max(0, w.itw - (r.usedItw[w.proj] || 0))) + sum(r.wallets, w => odAvailOf(r, w)) + refundLeftC(r);   // 这个来源手里还没安排用途的钱：IT外包 剩余 + OD 额度 + 没用掉的返还
   const shortNeedOf = r => r.assessed ? Math.max(0, r.planCny * r.target - endExecOf(r)) : 0;                                              // 到目标还差多少
   // 能给 1 月 PO 的 = 手里的钱超出「到目标还差的钱」的部分。没达标的预算项：差的那部分留给今年（只能走 OD），超出目标的部分是结余、可以给 1 月
-  // 今年结项（用户 2026-11-28：「我一般来说，调整到 100% 的就是不能用来下明年 po 的预算项目」）：多条规划挂同一个 IT 预算项时，其中有一条是 100% 就整个不给 1 月（宁少不多）
-  srcRows.forEach(r => { const ps = r.assessed && r.plan ? (r.plan.merged ? r.plan.plans : [r.plan]) : []; r.closing = ps.some(p => tgtOf(p) >= 0.9995); });
+  // 今年结项（r.closing，上面已经算好；用户 2026-11-28：「我一般来说，调整到 100% 的就是不能用来下明年 po 的预算项目」）：
+  // 多条规划挂同一个 IT 预算项时，其中有一条是 100% 就整个不给 1 月（宁少不多）
   // 每个预算项能给 1 月 PO 的上限：在 1 月分配之前就定好。之后钱被拿走，剩余会跟着变，不能再按剩余算（否则等于把拿走的扣了两次）
   const janCap0 = new Map(srcRows.map(r => [r, r.closing ? 0 : Math.max(0, leftAllOf(r) - shortNeedOf(r))]));
   const janTaken = new Map();   // 已经从这个来源拿给 1 月 PO 的钱
@@ -2800,8 +2808,32 @@ function janShortWhy(keepSum, canCut) {
     : '手里的钱其余都用在了今年的 PO 和 OD 上，调低目标也腾不出这么多；12 月下旬按能留的数下，团队 1 月可能紧一点';
 }
 
+// 花不完：12 月 PO → 年终清算 → 1 月 PO 都走完之后，手里还剩的钱，按预算项列（用户 2026-11-28 的口径）。三种：
+//   keep  没达标的预算项里，到目标还差、钱在手里，但 12 月的 PO 已下、只能走 OD，按现在的 OD 安排花不掉的
+//   close 今年结项的预算项（目标 100%）剩下的钱，带不到明年
+//   spare 各预算项超出目标的部分，1 月 PO 按团队需要下（用户 2026-12-09：金额仍按团队需要算）、用不完还剩的
+function leftoverOf(d) {
+  const keepL = d.rows.filter(r => r.keep > 500), closeL = d.rows.filter(r => r.closing && r.spare > 500), spareL = d.rows.filter(r => r.spare > 500 && !r.closing);
+  const keepT = sum(keepL, r => r.keep), closeT = sum(closeL, r => r.spare), spareT = sum(spareL, r => r.spare);
+  return { keepL, keepT, closeL, closeT, spareL, spareT, total: keepT + closeT + spareT, noMoney: Math.max(0, d.short.total - keepT) };   // noMoney：到不了目标、但手里没有钱的那部分（钱没到账，或钱本身不够）——这不是"花不完"
+}
+// 上面三种钱的明细（哪几个预算项、各多少、想花掉怎么办）。用户 2026-12-09：「我要知道，这么下之后有多少钱花不完，是哪个项目的」
+function leftoverHtml(d, lo) {
+  const keepT = lo.keepT, closeT = lo.closeT, spareT = lo.spareT, noMoney = lo.noMoney;
+  const tail = noMoney > 1000 ? '<div class="sub bad">另有 ' + fmtCny(noMoney) + ' 到不了目标，是因为钱没到账或钱本身不够，不是花不完</div>' : '';
+  if (keepT <= 500 && closeT <= 500 && spareT <= 500) return '<span style="color:var(--green)">没有 ✓</span>' + tail;
+  const seg = [];
+  if (keepT > 500) seg.push('<span class="warn">没达标的预算项里有 <b>' + fmtCny(keepT) + '</b> 钱在手里、到目标还差这么多，但 12 月的 PO 已下、只能走 OD，按现在的 OD 安排花不掉</span>：' +
+    lo.keepL.map(r => esc(r.decName) + ' <b>' + fmtCny(r.keep) + '</b>' + (r.refundLeft > 500 ? '<span class="muted">（其中冻结返还 ' + fmtCny(Math.min(r.refundLeft, r.keep)) + '）</span>' : '')).join('、') +
+    '<div class="sub">' + gapWays(d, keepT) + '</div>');
+  if (closeT > 500) seg.push('<span class="warn">今年结项、钱带不到明天的 <b>' + fmtCny(closeT) + '</b></span>（目标 100%，一分钱都不留给 1 月 PO）：' + lo.closeL.map(r => esc(r.decName) + ' <b>' + fmtCny(r.spare) + '</b>').join('、') +
+    '<div class="sub">' + (keepT > 500 ? '想花掉：办法同上' : gapWays(d, closeT)) + '</div>');
+  if (spareT > 500) seg.push('各预算项超出目标的钱，1 月 PO 按团队需要下、用不完，还剩 <b>' + fmtCny(spareT) + '</b>：' + lo.spareL.map(r => esc(r.decName) + ' ' + fmtCny(r.spare)).join('、') +
+    '<div class="sub">' + ((keepT > 500 || closeT > 500) ? '想花掉：办法同上；' : gapWays(d, spareT) + '；') + '这部分本来就能留给 1 月 PO</div>');
+  return seg.map((h, i) => i ? '<div class="sub" style="margin-top:4px">' + h + '</div>' : h).join('') + tail;
+}
+
 // 到不了目标、钱在手里却花不掉时的办法。用户 2026-11-28：每个月下多少 PO 是他定的，系统不会叫他多下；
-// 办法只有两个——找别人多挂 OD；找别人帮他在自己的预算项下挂 PO（就是「剔除出决策」的那类 PO：不抵团队的 PO，执行计入执行率）
 function gapWays(d, amount) {
   const rate = d.short.rate || 0;
   return '想花掉：① <b>找别人多挂 OD</b>' + (rate > 0 ? '（约合 ' + Math.ceil(amount / rate) + ' 个人月' : '') + '；写进变动计划后自动算进年终清算）　② <b>找别人在你的预算项下挂 PO</b>（导入后在 PO 台账把它「剔除出决策」：不抵你团队的 PO，执行仍计入你的执行率）';
@@ -2993,6 +3025,7 @@ function renderOps(c, d, m, ag) {
       (d.yearEnd ? '　｜　留给 1 月 PO <b>' + fmtCny(J.reserve) + '</b>' + (J.short > 0.5 ? '，<span class="bad">缺 ' + fmtCny(J.short) + '</span>' : ' ✓ 够') : '') +
       '<span class="muted">　明细见「OD 怎么挂」和「执行率明细」</span></div>';
   }
+  const lo = leftoverOf(d);   // 花不完的三类钱（见 leftoverOf）：下 PO 卡、钱怎么排、总览共用
   /* ---- 年底测算（11、12 月，替代上面的「年底预演」）。按用户 2026-11-29 确认的口径，按先后四步：
          ① 12 月的 PO（已下多少）→ ② 到年底还要花多少、钱从哪来 → ③ 1 月 PO（按平月出勤算；钱只从年底能达标和不考核的预算项里来）
          → ④ 花不完的是哪个预算项的钱。数字全部出自推演；数据有问题也照样给数，只是标出来 ---- */
@@ -3004,13 +3037,8 @@ function renderOps(c, d, m, ag) {
     // ③ 1 月 PO 的钱从哪来：只算年底能达标和不考核的预算项；没达标的预算项里剩下的钱留给今年（只能走 OD）
     const janBy = {};
     (J.alloc || []).forEach(x => { janBy[x.name] = (janBy[x.name] || 0) + x.amt; });
-    // 花不完（用户 2026-11-28 的口径）：按 12 月 PO → 年终清算 → 1 月 PO 走完之后，手里还剩的钱，按预算项列出。三种：
-    //   没达标的预算项里，到目标还差、钱在手里，但 12 月的 PO 已下、只能走 OD，按现在的 OD 安排花不掉的（keep）
-    //   今年结项的预算项（目标 100%）剩下的钱，带不到明年（close）
-    //   各预算项超出目标的部分，留给 1 月 PO 之后还剩的（spare）
-    const keepL = d.rows.filter(r => r.keep > 500), keepT = sum(keepL, r => r.keep);
-    const spareL = d.rows.filter(r => r.spare > 500 && !r.closing), spareT = sum(spareL, r => r.spare), closeL = d.rows.filter(r => r.closing && r.spare > 500), closeT = sum(closeL, r => r.spare);   // 今年结项（目标 100%）剩的钱带不到明年，单列
-    const noMoney = Math.max(0, d.short.total - keepT);   // 到不了目标、但手里没有钱的那部分（钱没到账，或钱本身不够）——这不是"花不完"
+    // 花不完的三类钱见 leftoverOf()。11 月在这里展开；12 月在「下 PO」卡（那时是 1 月 PO）里展开，这里只留一句
+    const keepL = lo.keepL, keepT = lo.keepT, closeL = lo.closeL, closeT = lo.closeT, spareL = lo.spareL, spareT = lo.spareT, noMoney = lo.noMoney;   // 到不了目标、但手里没有钱的那部分（钱没到账，或钱本身不够）——这不是"花不完"
     parts.ye += '<div class="preview-line ye-calc" id="opsYeCalc"><b>年底测算</b><span class="muted">（按现在的情况推到 12 月 31 日；12 月的 PO 下了多少见「下 PO」）</span>' +
       '<div class="yc-row"><span class="yc-k">① 到年底还要花</span><span><b>' + fmtCny(R.total) + '</b>　＝　' + (nov && R.odCur > 0.5 ? '11 月底 OD ' + fmtCny(R.odCur) + '　＋　' : '') + '12 月 PO 执行 ' + fmtCny(R.po) + '　＋　年终清算 ' + fmtCny(R.odDec) + (c.odYearEnd.manual > 0 ? '（按你的测算）' : '') +
         '　→　' + (cs ? '<span class="bad">不够：到 ' + esc(cs.when) + '（' + esc(cs.label) + '）时差 <b>' + fmtCny(cs.short) + '</b></span>' : '<span style="color:var(--green)">钱够 ✓</span>' + (minEv ? '，最紧的时候（' + esc(minEv.when) + '）手里还有 ' + fmtCny(minEv.avail) : '')) +
@@ -3025,14 +3053,7 @@ function renderOps(c, d, m, ag) {
         (J.short > 0.5 ? '，<span class="bad">缺 <b>' + fmtCny(J.short) + '</b></span>' : '，<span style="color:var(--green)">够 ✓</span>') +
         (keepT > 500 ? '<div class="sub warn">没达标的预算项里，到目标还差的那部分钱 <b>' + fmtCny(keepT) + '</b> 留给今年（只能走 OD），没算进 1 月的钱</div>' : '') + '</span></div>' +
       '<div class="yc-row"><span class="yc-k">③ 花不完</span><span>' +
-        (keepT > 500 ? '<span class="warn">没达标的预算项里有 <b>' + fmtCny(keepT) + '</b> 钱在手里、到目标还差这么多，但 12 月的 PO 已下、只能走 OD，按现在的 OD 安排花不掉</span>：' + keepL.map(r => esc(r.decName) + ' <b>' + fmtCny(r.keep) + '</b>' + (r.refundLeft > 500 ? '<span class="muted">（其中冻结返还 ' + fmtCny(Math.min(r.refundLeft, r.keep)) + '）</span>' : '')).join('、') +
-          '<div class="sub">' + gapWays(d, keepT) + '</div>' : '') +
-        (closeT > 500 ? (keepT > 500 ? '<div class="sub" style="margin-top:4px">' : '') + '<span class="warn">今年结项、钱带不到明年的 <b>' + fmtCny(closeT) + '</b></span>（目标 100%，一分钱都不留给 1 月 PO）：' + closeL.map(r => esc(r.decName) + ' <b>' + fmtCny(r.spare) + '</b>').join('、') +
-          '<div class="sub">' + (keepT > 500 ? '想花掉：办法同上' : gapWays(d, closeT)) + '</div>' + (keepT > 500 ? '</div>' : '') : '') +
-        (spareT > 500 ? (keepT > 500 || closeT > 500 ? '<div class="sub" style="margin-top:4px">' : '') + '留给 1 月 PO 之后还剩 <b>' + fmtCny(spareT) + '</b>（各预算项超出目标的部分）：' + spareL.map(r => esc(r.decName) + ' ' + fmtCny(r.spare)).join('、') +
-          '<div class="' + (keepT > 500 || closeT > 500 ? 'muted' : 'sub') + '">' + (keepT > 500 || closeT > 500 ? '想花掉：办法同上' : gapWays(d, spareT)) + '</div>' + (keepT > 500 || closeT > 500 ? '</div>' : '') : '') +
-        (keepT <= 500 && closeT <= 500 && spareT <= 500 ? '<span style="color:var(--green)">没有 ✓</span>' : '') +
-        (noMoney > 1000 ? '<div class="sub bad">另有 ' + fmtCny(noMoney) + ' 到不了目标，是因为钱没到账或钱本身不够，不是花不完</div>' : '') + '</span></div>' +
+        (nov ? leftoverHtml(d, lo) : (lo.total > 500 ? '<b>' + fmtCny(lo.total) + '</b>——哪几个预算项、各多少、想花掉怎么办，见上面的「下 PO」卡' : '<span style="color:var(--green)">没有 ✓</span>')) + '</span></div>' +
       '</div>';
   }
   /* 下 PO：固定回答三件事——这次下多少 → 钱够不够 → 从哪些预算项出；下之前要先做的摆在中间
@@ -3053,7 +3074,9 @@ function renderOps(c, d, m, ag) {
       beforePo(J, '') +
       q('从哪些预算项出', '<span class="muted">照着下面填，比例和在系统里下 PO 时填的一样</span>') +
       (partsHtml(J.parts, true) || allocHtml(J.alloc)) +
-      (!J.alloc.length && J.toIssue > 0 ? '<div class="ins-sub bad">没有可用的钱——达标后的结余不够</div>' : '') + planHtml() + '</div>';
+      (!J.alloc.length && J.toIssue > 0 ? '<div class="ins-sub bad">没有可用的钱——达标后的结余不够</div>' : '') +
+      q('下完还剩多少', lo.total > 500 ? '<b>' + fmtCny(lo.total) + '</b> 花不完（1 月 PO 按团队需要下完之后，手里还剩这些）：<br>' + leftoverHtml(d, lo) : '<span style="color:var(--green)">没有 ✓</span>　<span class="muted">1 月 PO 下完，手里的钱都有安排</span>') +
+      planHtml() + '</div>';
   } else if (P) {
     const basis = howTxt(P);
     const late = c.poDue.late;   // 过了 25 号还没下完
@@ -3092,7 +3115,7 @@ function renderOps(c, d, m, ag) {
       (n2 ? '<div><div class="po-chart-title">各钱包：本次出多少 · 出完还剩多少</div><div class="chart-box" style="height:' + h + 'px"><canvas id="poWalletChart"></canvas></div></div>' : '') + '</div>', false, 'sec');
   }
   /* ② OD：系统给出的挂法——每个月底那笔扣减挂在哪个花钱项目、从哪些预算项出（规则见 calc）：
-       先花还有缺口的来源（年底先用验收返还），锚定项目里不够就去别的项目找，这部分就挂到那个项目上；缺口都补到了才花没缺口的来源。
+       先花还有缺口的来源（年底先用验收返还），锚定项目里不够就去别的项目找，这部分就挂到那个项目上；缺口都补到了，先花今年结项的（目标 100%，钱带不到明天），最后才花别的没缺口的来源。
        本月那笔是必做的，往后各月是预演 */
   const yes = v => v > 500 ? fmtCny(v) : '<span class="muted">—</span>';
   const srcTxt = (used, xferW, refundPast, refundCur) => {
@@ -3279,7 +3302,7 @@ function renderOps(c, d, m, ag) {
         '<td class="num">' + (r.po > 0 ? fmtCny(r.po) : '<span class="muted">—</span>') + (r.poNext > 0 ? '<div class="sub">本月 ' + fmtCny(r.poNext) + '</div>' : '') + '</td><td class="num">' + (r.odExec > 0 ? fmtCny(r.odExec) : '<span class="muted">—</span>') + '</td><td class="num">' + (r.jan > 0 ? fmtCny(r.jan) : '<span class="muted">—</span>') + '</td>' +
         '<td class="num">' + (r.planCny ? fmtPct(r.rate) : '—') + '</td><td>' + st + '</td><td class="num">' + leftTxt + '</td></tr>';
     }).join('') +
-    '</tbody></table></div><div class="muted" style="margin-top:6px">缺口 = 规划×目标 − 已执行 − 在途将执行。后续 PO 和 OD 都先花还有缺口的来源（缺口大的优先），缺口补齐了才花别的来源；OD 在年底先用验收返还（这笔钱只有 OD 这一条路）；1 月 PO 只用各预算项超出目标的部分（没达标的，到目标还差的钱留给今年，只能走 OD）。达标与否按配置里的安排算，配置里没有的 OD 不替你假设。留给今年的 ＝ 没达标的预算项里到目标还差、钱在手里的；花不掉 ＝ 1 月 PO 之后还剩的。' + (d.exclExec > 0.5 ? ' 带 * 的「在途将执行」含剔除出决策的 PO 还会执行的 <b>' + fmtCny(d.exclExec) + '</b>：别的团队在花你的预算，计入该来源的年底执行，但不抵团队的月度 PO。' : '') + '</div>', false, 'sec');
+    '</tbody></table></div><div class="muted" style="margin-top:6px">缺口 = 规划×目标 − 已执行 − 在途将执行。后续 PO 和 OD 都先花还有缺口的来源（缺口大的优先），缺口补齐了先花今年结项的（目标 100%，钱带不到明年），最后才花别的来源；OD 在年底先用验收返还（这笔钱只有 OD 这一条路）；1 月 PO 只用各预算项超出目标的部分（没达标的，到目标还差的钱留给今年，只能走 OD）。达标与否按配置里的安排算，配置里没有的 OD 不替你假设。留给今年的 ＝ 没达标的预算项里到目标还差、钱在手里的；花不掉 ＝ 1 月 PO 之后还剩的。' + (d.exclExec > 0.5 ? ' 带 * 的「在途将执行」含剔除出决策的 PO 还会执行的 <b>' + fmtCny(d.exclExec) + '</b>：别的团队在花你的预算，计入该来源的年底执行，但不抵团队的月度 PO。' : '') + '</div>', false, 'sec');
   return parts;
 }
 
@@ -3557,10 +3580,12 @@ function renderOverview(c, d) {
   const miss = d.rows.filter(r => r.assessed && !r.hit && r.short > 3000);                        // 只差零头的不算
   const tgt = d.weightedTarget != null ? d.weightedTarget : yearParams(c.Y).execRateTarget;
   const foreCls = d.assessed > 0 ? (d.hit >= d.assessed ? 'c-green' : 'c-red') : (c.forecastRate != null && c.forecastRate >= tgt ? 'c-green' : 'c-red');
-  const spareAll = sum(d.rows, r => r.spare);   // 1 月 PO 之后还剩的（含今年结项带不到明天的）；有就在结论后面带一句，明细在「钱怎么排」
+  const lo = leftoverOf(d), spareAll = lo.closeT + lo.spareT;   // 1 月 PO 之后还剩的（含今年结项带不到明天的）；有就在结论后面带一句，并写明是哪几个预算项（用户 2026-12-09）
+  const loList = lo.closeL.concat(lo.spareL).sort((a, b) => b.spare - a.spare);
+  const loTxt = loList.slice(0, 3).map(r => esc(r.decName) + ' ' + fmtCny(r.spare)).join('、') + (loList.length > 3 ? ' 等 ' + loList.length + ' 个预算项' : '');
   const tile = (lab, val, sub, to) => '<div class="ov-tile" data-action="goto:anchor" data-target="' + to + '"><div class="ov-top"><span class="lab">' + lab + '</span><span class="go">明细 ↓</span></div><div class="ov-val">' + val + '</div><div class="ov-sub">' + sub + '</div></div>';
   el.innerHTML = '<div class="ov-head"><span class="v-lab">本期结论</span><span class="muted">截至 ' + esc(String(c.snap.date || '').slice(5)) + '</span>　<b>' + mark[v.lv] + ' ' + v.head + '</b>' +
-    (ye && spareAll > 500 ? '　<span class="warn">另有 <b>' + fmtCny(spareAll) + '</b> 花不完</span>' : '') + '</div>' +
+    (ye && spareAll > 500 ? '　<span class="warn">另有 <b>' + fmtCny(spareAll) + '</b> 花不完</span>' + (loTxt ? '：' + loTxt : '') : '') + '</div>' +
     '<div class="ov-grid">' +
     tile('可支配的钱', '<span class="' + (cs ? 'c-red' : '') + '">' + fmtCny(c.remainTotal) + '</span>',
       'IT外包 ' + fmtCny(itwRemain) + ' · OD 额度 ' + fmtCny(odRemain) + (O.excessOd > 10000 ? '<span class="warn">（多余 OD ' + fmtCny(O.excessOd) + '）</span>' : '') +
