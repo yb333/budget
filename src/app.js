@@ -2979,6 +2979,7 @@ function moneyChartHtml(c, d) {
   if (!d || !c.snap) return '';
   const items = healthRows(c, d);
   if (!items.length) return '';
+  const maxAll = Math.max(1, ...items.map(x => { const r0 = x.r, s0 = r0.code && c.per[r0.code]; return Math.max(s0 ? s0.avail : 0, r0.planCny || 0); }));   // 所有预算项里最大的（到账、规划里取大）：下面细条按它定长
   const planLink = (pid, nm) => '<a class="lnk" data-action="goto:anchor" data-target="plan-' + esc(pid) + '" title="点到年初规划表里改（名称、金额、目标、挂在哪个 IT 预算项）">' + esc(nm) + '</a>';
   const cy = v => '<span class="nw">' + fmtCny(v) + '</span>';   // 备注里的金额不断行
   const rowHtml = x => {
@@ -2996,6 +2997,10 @@ function moneyChartHtml(c, d) {
       : (granted > 0 && pg < 98.5 ? '<i class="mk g" style="left:' + pg.toFixed(2) + '%" title="到账 ' + fmtCny(granted) + '"></i>' : '') +
         (plan > 0 && pp < 98.5 ? '<i class="mk p" style="left:' + pp.toFixed(2) + '%" title="规划 ' + fmtCny(plan) + '"></i>' : '');
     const bar = '<div class="mbar">' + seg('a', r.exec, '已执行') + seg('b', frozen, 'PO 冻结') + seg('c', left, '账户还有') + seg('u', un, '未到账') + mks + '</div>';
+    // 下面细条：规模。所有预算项同一个比例，实心 = 到账、斜纹 = 未到账——上面的条按各项自己的数定长，比不出谁多谁少
+    // （用户 2026-12-10：「这么看确实一眼看不出来预算之间的多与少哈，你可以像个办法，能够把这个也能体现出来，当前这个图挺好了，我理解也不用大改」）
+    const szG = Math.min(granted, maxAll) / maxAll * 100, szU = Math.max(0, Math.min(plan - granted, un, maxAll - granted)) / maxAll * 100;
+    const sizeBar = (granted + plan) > 0 ? '<div class="sbar2" title="到账 ' + fmtCny(granted) + '（各项之间比长短）' + (szU > 0.05 ? '，另有未到账 ' + fmtCny(Math.min(plan - granted, un)) : '') + '"><i class="sg" style="width:' + szG.toFixed(2) + '%"></i>' + (szU > 0.05 ? '<i class="su" style="width:' + szU.toFixed(2) + '%"></i>' : '') + '</div>' : '';
     const subPlans = r.plan ? (r.plan.merged ? r.plan.plans : [r.plan]) : [];
     const nameCell = r.unmatched ? '<b>' + esc(r.platName || r.name) + '</b><div class="sub muted">IT 预算项 ' + esc(r.code) + ' · 规划里没有</div>'
       : (r.plan && r.plan.merged) ? '<b>' + esc(r.platName) + '</b><div class="sub muted">IT 预算项 ' + esc(r.code) + ' · 挂着 ' + subPlans.length + ' 条规划</div>'
@@ -3009,7 +3014,7 @@ function moneyChartHtml(c, d) {
       '　PO 冻结 ' + (frozen > 500 ? '<b>' + cy(frozen) + '</b>' + (r.refund > 500 ? '<span class="muted">，验收后返还约 ' + cy(r.refund) + '</span>' : '') : '<span class="muted">—</span>');
     const wl = r.wallets.map(w => (c.hasProj ? '<b>' + esc(w.proj) + '</b> ' : '') + 'IT外包 ' + cy(w.itw) + (w.od > 500 ? ' · OD ' + cy(w.od) : '')).join('；');
     const l3 = '账户还有 <b>' + cy(left) + '</b>' + (wl && left > 500 ? '<span class="muted">：' + wl + '</span>' : '');
-    const row = '<tr class="g' + x.g + '"><td class="src">' + nameCell + '</td><td class="bar-cell">' + bar + '</td><td class="notes"><div class="mn">' + l1 + '</div><div class="mn">' + l2 + '</div><div class="mn">' + l3 + '</div></td></tr>';
+    const row = '<tr class="g' + x.g + '"><td class="src">' + nameCell + '</td><td class="bar-cell">' + bar + sizeBar + '</td><td class="notes"><div class="mn">' + l1 + '</div><div class="mn">' + l2 + '</div><div class="mn">' + l3 + '</div></td></tr>';
     // 多对一：每条规划一行看到账（执行不拆——钱从这个 IT 预算项出）
     const subs = (r.plan && r.plan.merged) ? r.plan.plans.map((p, pi) => {
       const g = d.planGrant[p.id], noAttr = (g && g.noAttr > 500 && pi === 0) ? g.noAttr : 0;   // 没选归属的授予是整个 IT 预算项的，只在第一条规划下写一次
@@ -3019,12 +3024,12 @@ function moneyChartHtml(c, d) {
     }).join('') : '';
     return row + subs;
   };
-  return '<h3 class="sec-title">每个预算项的钱<span class="muted">　到账了多少、冻在 PO 里多少、账户还有多少；竖线是到账和规划</span></h3>' +
-    '<div class="tbl-wrap"><table class="tbl tbl-money"><thead><tr><th>IT 预算项<div class="sub">一对一：规划里的名字 · 系统里对应哪一项<br>多对一：系统名，下面每条规划一行</div></th><th>图<div class="sub">已执行 → PO 冻结 → 账户还有 → 未到账</div></th><th>备注</th></tr></thead><tbody>' +
+  return '<h3 class="sec-title">每个预算项的钱<span class="muted">　到账了多少、冻在 PO 里多少、账户还有多少；竖线是到账和规划，下面细条看各项的多少</span></h3>' +
+    '<div class="tbl-wrap"><table class="tbl tbl-money"><thead><tr><th>IT 预算项<div class="sub">一对一：规划里的名字 · 系统里对应哪一项<br>多对一：系统名，下面每条规划一行</div></th><th>图<div class="sub">上：已执行 → PO 冻结 → 账户还有 → 未到账<br>下：到账（斜纹 = 未到账），各项之间比长短</div></th><th>备注</th></tr></thead><tbody>' +
     items.map(rowHtml).join('') + '</tbody></table></div>' +
-    '<div class="bar-legend"><span><i class="mg-a"></i>已执行</span><span><i class="mg-b"></i>PO 冻结</span><span><i class="mg-c"></i>账户还有</span><span><i class="mg-u"></i>未到账</span>' +
+    '<div class="bar-legend"><span><i class="mg-a"></i>已执行</span><span><i class="mg-b"></i>PO 冻结</span><span><i class="mg-c"></i>账户还有</span><span><i class="mg-u"></i>未到账</span><span class="sep">｜</span><span><i class="lg-s2"></i>下面细条：到账（各项之间比长短）</span>' +
     '<span class="sep">｜</span><span><i class="lg-mk mk-g"></i>到账</span><span><i class="lg-mk mk-p"></i>规划</span></div>' +
-    '<div class="muted" style="margin-top:4px">条的总长按每个预算项自己的数定，各项之间不比长短。PO 冻结有时比平台从余额里扣掉的「在途预测」多一点，这时条会比到账线长出一小截：多出的钱冻在 PO 里，平台仍算在余额里。</div>';
+    '<div class="muted" style="margin-top:4px">上面的条看这个预算项的钱怎么分的：总长按它自己的数定，各项之间不比长短；下面的细条看规模：所有预算项同一个比例（到账，斜纹是未到账）。PO 冻结有时比平台从余额里扣掉的「在途预测」多一点，这时上面的条会比到账线长出一小截：多出的钱冻在 PO 里，平台仍算在余额里。</div>';
 }
 // 钱包 = 花钱项目 × 预算项（下 PO、OD 扣减都落在钱包上）。执行表的余额按花钱项目各有一份；在途冻结按钱包记
 function walletHtml(c, d) {
