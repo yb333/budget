@@ -2943,42 +2943,20 @@ function srcHealthHtml(c, d, opts) {
         ? '<div class="sub bad">规划：' + subPlans.map(p => { const g = d.planGrant[p.id]; return esc(p.name) + (g && g.split ? '（未到账 ' + fmtCny(g.un) + '）' : ''); }).join('、') + (noSplit ? '　合计未到账 <b>' + fmtCny(r.un) + '</b>' : '') + '</div>'
         : (gs.length && gs[0].split ? '<div class="sub bad">规划 ' + fmtCny(gs[0].plan) + ' · 到账 ' + fmtCny(gs[0].got) + ' · 未到账 <b>' + fmtCny(gs[0].un) + '</b></div>' : '');
     }
-    const carry = (s && c.snap && c.snap.rows[r.code]) ? ((c.snap.rows[r.code].itw.prior || 0) + (c.snap.rows[r.code].od.prior || 0)) : 0;
-    // 预算来源页（full，v1.26）：每个预算项的钱摆在一起——到账 / PO 冻结 / 账户还有，再是已执行、目标 → 预计年底（细条放在文字下面）。
-    // 用户 2026-12-10：「我们能够看到每个预算项，现在账户还有多少钱，po冻结多少钱，到账了多少钱，这个明细，现在预算来源这里，好像有的信息没有呢？」
-    // 原来「已执行」「可支配」在最右边、被挤出可视范围；「PO 冻结」只有「其中冻在 PO 里」那一行，其实那是验收后会返还的部分
-    const frozenT = r.code ? sum(Object.values(c.wallets).filter(w => w.code === r.code), w => w.frozen || 0) : 0;   // 这个预算项在途的 PO 冻结（各花钱项目合计）
-    const itwAvailT = s ? sum(Object.values(s.byProj || {}), o => o.itwAvail || 0) : 0, odAvailT = s ? Math.max(0, s.avail - itwAvailT) : 0;
-    const planLine = !r.plan ? '' : '<div class="sub">规划 ' + fmtCny(r.planCny) + (subPlans.length === 1 && subPlans[0].amountW != null ? '<br>' + fmtWusd(wusdOf(subPlans[0])) + ' 万美金' : (subPlans.length > 1 ? '（' + subPlans.length + ' 条规划相加）' : '')) + '</div>';
-    const grantFull = (s ? '到账 <b>' + fmtCny(s.avail) + '</b>' + (odAvailT > 500 ? '<div class="sub">IT外包 ' + fmtCny(itwAvailT) + ' · OD ' + fmtCny(odAvailT) + '</div>' : '') + (carry > 500 ? '<div class="sub">含往年结转 ' + fmtCny(carry) + '</div>' : '')
-      : (r.plan ? '到账 <b>' + fmtCny(0) + '</b>' : '<span class="muted">平台上还没有这一项</span>')) + planLine +
-      (!r.plan || !s ? '' : r.un > r.tol ? '<div class="sub bad">未到账 <b>' + fmtCny(r.un) + '</b></div>' : '<div class="sub" style="color:var(--green)">✓ 都到了</div>');
-    const frozenFull = frozenT > 500 ? '<b>' + fmtCny(frozenT) + '</b>' + (r.refund > 500 ? '<div class="sub">验收后返还约 ' + fmtCny(r.refund) + '</div>' : '') : '<span class="muted">—</span>';
-    const leftFull = fmtCny(r.funds) + (r.wallets.length ? '<div class="sub">' + (wallets || '—') + '</div>' : '');
-    const execFull = s ? fmtCny(r.exec) + '<div class="sub">' + (r.planCny ? fmtPct(now) + ' · ' : '') + 'IT外包 ' + fmtCny(s.itwExec) + ' · OD ' + fmtCny(s.odExec) + '</div>' : '—';
+    // 完整版（预算来源页）只讲执行率：目标 → 预计年底（细条放在文字下面）。到账 / PO 冻结 / 账户还有在 moneyChartHtml() 里（图 ＋ 右边备注），不在这里重复
     const body = full
-      ? '<td class="num">' + grantFull + '</td><td class="num">' + frozenFull + '</td><td class="num">' + leftFull + '</td><td class="num">' + execFull + '</td>' +
-        '<td class="main">' + main + (r.planCny && !r.notGranted ? '<div style="margin-top:6px">' + srcBar(r, c) + '</div>' : '') + '</td>'
+      ? '<td class="main">' + main + (r.planCny && !r.notGranted ? '<div style="margin-top:6px">' + srcBar(r, c) + '</div>' : '') + '</td>'
       : '<td class="main">' + main + '</td>' +
         '<td class="bar-cell">' + (r.notGranted ? '<span class="muted">平台上还没有这一项</span>' : srcBar(r, c)) + '</td>' +
         '<td class="num">' + fmtCny(r.funds) + (r.wallets.length ? '<div class="sub">' + (wallets || '—') + '</div>' : '') + '</td>';
-    const row = '<tr class="g' + x.g + (x.g >= 2 && !open ? ' ok' : '') + '">' +
+    return '<tr class="g' + x.g + (x.g >= 2 && !open ? ' ok' : '') + '">' +
       '<td><span class="tag ' + x.tag[0] + '">' + x.tag[1] + '</span></td>' +
       '<td class="src">' + nameCell + grantLine + '</td>' + body + '</tr>';
-    // 多对一：每条规划一行，看到账（执行不拆——钱从这个 IT 预算项出）
-    const subs = (full && r.plan && r.plan.merged) ? r.plan.plans.map((p, pi) => {
-      const g = d.planGrant[p.id], noAttr = (g && g.noAttr > 500 && pi === 0) ? g.noAttr : 0;   // 没选归属的授予是整个 IT 预算项的，只在第一条规划下写一次
-      return '<tr class="sub-plan g' + x.g + (x.g >= 2 && !open ? ' ok' : '') + '"><td></td><td class="src">└ ' + planLink(p.id, p.name) + '</td>' +
-        '<td class="num">' + (g ? (g.split ? '到账 ' + fmtCny(g.got) : '<span class="muted">按规划拆不开</span>') + '<div class="sub">规划 ' + fmtCny(g.plan) + ' · 目标 ' + (p.target != null ? fmtPct(p.target) : '默认') + '</div>' + (noAttr ? '<div class="sub warn">有 ' + fmtCny(noAttr) + ' 的授予还没选归属</div>' : '') +
-          (g.split ? (g.un > g.tol ? '<div class="sub bad">未到账 ' + fmtCny(g.un) + '</div>' : '<div class="sub" style="color:var(--green)">✓ 都到了</div>') : '') : '<span class="muted">—</span>') + '</td>' +
-        '<td colspan="4" class="muted">执行不按规划拆：钱从这个 IT 预算项出，执行率按 IT 预算项合并算</td></tr>';
-    }).join('') : '';
-    return row + subs;
   };
   const head = full
-    ? '<thead><tr><th>状态</th><th>IT 预算项<div class="sub">一对一：规划里的名字 · 系统里对应哪一项<br>多对一：系统名，下面每条规划一行</div></th><th class="num">到账<div class="sub">往年结转 + 本年度授予<br>对照规划</div></th><th class="num">PO 冻结<div class="sub">在途的 PO<br>验收后返还一部分</div></th><th class="num">账户还有<div class="sub">现在剩余<br>按花钱项目</div></th><th class="num">已执行<div class="sub">到现在 · 占规划</div></th><th>目标 → 预计年底<div class="sub">算法的最终目标：预计年底 ≥ 目标<br>细条：上执行、下到账</div></th></tr></thead>'
+    ? '<thead><tr><th>状态</th><th>IT 预算项<div class="sub">一对一：规划里的名字 · 系统里对应哪一项<br>多对一：系统名</div></th><th>目标 → 预计年底<div class="sub">算法的最终目标：预计年底 ≥ 目标　细条：上执行、下到账</div></th></tr></thead>'
     : '<thead><tr><th>状态</th><th>IT 预算项<div class="sub">一对一：规划里的名字 · 系统里对应哪一项　多对一：系统名</div></th><th>目标 → 预计年底<div class="sub">算法的最终目标：预计年底 ≥ 目标</div></th><th class="bar-cell">执行和到账<div class="sub">上：执行　下：到账</div></th><th class="num">可支配<div class="sub">按钱包</div></th></tr></thead>';
-  const colN = full ? 7 : 5;
+  const colN = full ? 3 : 5;
   const okN = cnt(2) + cnt(3), badN = items.length - okN, hitN = cnt(2), unN = items.filter(x => x.r.unmatched).length;
   const foldRow = (okN > 0 && !full) ? '<tr class="fold-row" data-action="health:toggle"><td colspan="' + colN + '">' + (open ? '▾' : '▸') + ' 其余 ' + okN + ' 个不用管：达标 ' + hitN + ' 个 · 不考核 ' + cnt(3) + ' 个</td></tr>' : '';
   return '<div class="tbl-wrap"><table class="tbl tbl-health' + (open ? ' open' : '') + (full ? ' full' : '') + '">' + head + '<tbody>' +
@@ -2992,6 +2970,61 @@ function srcHealthHtml(c, d, opts) {
     '<span class="tag t-amber">差一点 · 钱还在</span> 差的钱都在这个 IT 预算项里，再挂 OD 就能补平（12 月的 PO 下了之后，这笔钱只有 OD 这一条路）　' +
     '<span class="tag t-amber">规划里没有</span> 平台有、规划里没对上——新增一条规划挂上，或剔除　' +
     '<span class="tag t-gray">还没到账</span> 规划了、平台上还没出现</div>';
+}
+// 预算来源页「每个预算项的钱」：左边一根堆叠条（已执行 → PO 冻结 → 账户还有 → 未到账），右边一栏备注。
+// 用户 2026-12-10：「我们能够看到每个预算项，现在账户还有多少钱，po冻结多少钱，到账了多少钱，这个明细」「我觉得还是有个图会比较好呢，能不能在图上表示，然后右边列一个备注的说明呢」
+// 条的总长按这个预算项自己的数定（规划、到账、三段之和里最大的再留一点边），各项之间不比长短；竖线是到账和规划。
+// PO 冻结有时比平台从余额里扣掉的「在途预测」多一点，这时条会比到账线长出一小截——多出的钱冻在 PO 里，平台仍算在余额里
+function moneyChartHtml(c, d) {
+  if (!d || !c.snap) return '';
+  const items = healthRows(c, d);
+  if (!items.length) return '';
+  const planLink = (pid, nm) => '<a class="lnk" data-action="goto:anchor" data-target="plan-' + esc(pid) + '" title="点到年初规划表里改（名称、金额、目标、挂在哪个 IT 预算项）">' + esc(nm) + '</a>';
+  const cy = v => '<span class="nw">' + fmtCny(v) + '</span>';   // 备注里的金额不断行
+  const rowHtml = x => {
+    const r = x.r, s = r.code && c.per[r.code];
+    const granted = s ? s.avail : 0, itwA = s ? sum(Object.values(s.byProj || {}), o => o.itwAvail || 0) : 0, odA = Math.max(0, granted - itwA);
+    const snapRow = (s && c.snap.rows[r.code]) || null, carry = snapRow ? ((snapRow.itw.prior || 0) + (snapRow.od.prior || 0)) : 0;
+    const frozen = r.code ? sum(Object.values(c.wallets).filter(w => w.code === r.code), w => w.frozen || 0) : 0;   // 这个预算项在途的 PO 冻结（各花钱项目合计）
+    const left = r.funds, plan = r.planCny || 0, un = r.un || 0, tol = r.tol || 500;
+    const tot = Math.max(plan, granted, r.exec + frozen + left, 1) * 1.04;
+    const lblW = t => t.split('').reduce((a, ch) => a + (/[\u4e00-\u9fff]/.test(ch) ? 12 : 7.6), 0) + 10;   // 一段金额文字大概多宽
+    const seg = (cls, v, name) => { if (!(v > 0)) return ''; const w = v / tot, t = fmtCny(v); return '<div class="seg ' + cls + '" style="width:' + (w * 100).toFixed(2) + '%" title="' + name + ' ' + t + '">' + (cls !== 'u' && w * 500 >= lblW(t) ? t : '') + '</div>'; };   // 段够宽才写金额（条按 500px 估）
+    const pg = granted / tot * 100, pp = plan / tot * 100;
+    const mks = (plan > 0 && granted > 0 && Math.abs(pg - pp) < 1.2)   // 到账线和规划线挨得太近就合成一根（悬停看两个数）
+      ? '<i class="mk g" style="left:' + pg.toFixed(2) + '%" title="到账 ' + fmtCny(granted) + ' · 规划 ' + fmtCny(plan) + '"></i>'
+      : (granted > 0 && pg < 98.5 ? '<i class="mk g" style="left:' + pg.toFixed(2) + '%" title="到账 ' + fmtCny(granted) + '"></i>' : '') +
+        (plan > 0 && pp < 98.5 ? '<i class="mk p" style="left:' + pp.toFixed(2) + '%" title="规划 ' + fmtCny(plan) + '"></i>' : '');
+    const bar = '<div class="mbar">' + seg('a', r.exec, '已执行') + seg('b', frozen, 'PO 冻结') + seg('c', left, '账户还有') + seg('u', un, '未到账') + mks + '</div>';
+    const subPlans = r.plan ? (r.plan.merged ? r.plan.plans : [r.plan]) : [];
+    const nameCell = r.unmatched ? '<b>' + esc(r.platName || r.name) + '</b><div class="sub muted">IT 预算项 ' + esc(r.code) + ' · 规划里没有</div>'
+      : (r.plan && r.plan.merged) ? '<b>' + esc(r.platName) + '</b><div class="sub muted">IT 预算项 ' + esc(r.code) + ' · 挂着 ' + subPlans.length + ' 条规划</div>'
+      : (r.plan ? planLink(r.plan.id, r.name) : '<b>' + esc(r.name) + '</b>') + (r.platName && r.platName !== r.name ? '<div class="sub">系统：' + esc(r.platName) + (r.code ? ' [' + esc(r.code) + ']' : '') + '</div>' : (r.code ? '<div class="sub muted">IT 预算项 ' + esc(r.code) + '</div>' : ''));
+    // 备注：到账（对照规划、未到账）→ 已执行、PO 冻结（验收后返还）→ 账户还有（按花钱项目）
+    const l1 = (s ? '<b>到账 ' + cy(granted) + '</b>' + (odA > 500 ? '<span class="muted">（IT外包 ' + cy(itwA) + ' · OD ' + cy(odA) + '）</span>' : '') + (carry > 500 ? '<span class="muted">，含往年结转 ' + cy(carry) + '</span>' : '')
+      : (plan ? '到账 <b>' + cy(0) + '</b>' : '—')) +
+      (plan ? '<span class="muted">　规划 ' + cy(plan) + (subPlans.length === 1 && subPlans[0].amountW != null ? '（' + fmtWusd(wusdOf(subPlans[0])) + ' 万美金）' : (subPlans.length > 1 ? '（' + subPlans.length + ' 条规划相加）' : '')) + '</span>' : '') +
+      (un > tol ? '　<span class="bad nw">未到账 ' + cy(un) + '</span>' : (plan && s ? '　<span class="c-green nw">✓ 都到了</span>' : ''));
+    const l2 = (s ? '已执行 ' + cy(r.exec) + (plan ? '<span class="muted">（' + fmtPct(r.exec / plan) + '）</span>' : '') : '<span class="muted">平台上还没有这一项</span>') +
+      '　PO 冻结 ' + (frozen > 500 ? '<b>' + cy(frozen) + '</b>' + (r.refund > 500 ? '<span class="muted">，验收后返还约 ' + cy(r.refund) + '</span>' : '') : '<span class="muted">—</span>');
+    const wl = r.wallets.map(w => (c.hasProj ? '<b>' + esc(w.proj) + '</b> ' : '') + 'IT外包 ' + cy(w.itw) + (w.od > 500 ? ' · OD ' + cy(w.od) : '')).join('；');
+    const l3 = '账户还有 <b>' + cy(left) + '</b>' + (wl && left > 500 ? '<span class="muted">：' + wl + '</span>' : '');
+    const row = '<tr class="g' + x.g + '"><td class="src">' + nameCell + '</td><td class="bar-cell">' + bar + '</td><td class="notes"><div class="mn">' + l1 + '</div><div class="mn">' + l2 + '</div><div class="mn">' + l3 + '</div></td></tr>';
+    // 多对一：每条规划一行看到账（执行不拆——钱从这个 IT 预算项出）
+    const subs = (r.plan && r.plan.merged) ? r.plan.plans.map((p, pi) => {
+      const g = d.planGrant[p.id], noAttr = (g && g.noAttr > 500 && pi === 0) ? g.noAttr : 0;   // 没选归属的授予是整个 IT 预算项的，只在第一条规划下写一次
+      return '<tr class="sub-plan g' + x.g + '"><td class="src">└ ' + planLink(p.id, p.name) + '</td><td></td><td class="notes"><div class="mn">' +
+        (g ? '<span class="muted">规划 ' + cy(g.plan) + ' · 目标 ' + (p.target != null ? fmtPct(p.target) : '默认') + '</span>　' + (g.split ? '到账 ' + cy(g.got) + (g.un > g.tol ? '　<span class="bad nw">未到账 ' + cy(g.un) + '</span>' : '　<span class="c-green nw">✓ 都到了</span>') : '<span class="muted">按规划拆不开</span>') + (noAttr ? '　<span class="warn nw">有 ' + cy(noAttr) + ' 的授予还没选归属</span>' : '') : '—') +
+        '</div></td></tr>';
+    }).join('') : '';
+    return row + subs;
+  };
+  return '<h3 class="sec-title">每个预算项的钱<span class="muted">　到账了多少、冻在 PO 里多少、账户还有多少；竖线是到账和规划</span></h3>' +
+    '<div class="tbl-wrap"><table class="tbl tbl-money"><thead><tr><th>IT 预算项<div class="sub">一对一：规划里的名字 · 系统里对应哪一项<br>多对一：系统名，下面每条规划一行</div></th><th>图<div class="sub">已执行 → PO 冻结 → 账户还有 → 未到账</div></th><th>备注</th></tr></thead><tbody>' +
+    items.map(rowHtml).join('') + '</tbody></table></div>' +
+    '<div class="bar-legend"><span><i class="mg-a"></i>已执行</span><span><i class="mg-b"></i>PO 冻结</span><span><i class="mg-c"></i>账户还有</span><span><i class="mg-u"></i>未到账</span>' +
+    '<span class="sep">｜</span><span><i class="lg-mk mk-g"></i>到账</span><span><i class="lg-mk mk-p"></i>规划</span></div>' +
+    '<div class="muted" style="margin-top:4px">条的总长按每个预算项自己的数定，各项之间不比长短。PO 冻结有时比平台从余额里扣掉的「在途预测」多一点，这时条会比到账线长出一小截：多出的钱冻在 PO 里，平台仍算在余额里。</div>';
 }
 // 钱包 = 花钱项目 × 预算项（下 PO、OD 扣减都落在钱包上）。执行表的余额按花钱项目各有一份；在途冻结按钱包记
 function walletHtml(c, d) {
@@ -3511,7 +3544,8 @@ function renderBudget() {
     ? '<div class="cons-diff info" style="margin-top:8px">🚫 已剔除 ' + c.excluded.length + ' 个预算来源（它的执行与 PO 均不参与计算）：' + c.excluded.map(x => esc(x) + (c.snap && c.snap.rows[x] ? ' ' + esc(c.snap.rows[x].name) : '')).join('、') + '　<button class="btn small" data-action="excl:manage">恢复</button></div>'
     : '';
   wrap.innerHTML = (sum ? '<div class="sum-line">' + sum + '</div>' : '') +
-    (items.length ? '<h3 class="sec-title">来源健康度</h3>' + srcHealthHtml(c, d, { full: true }) : '') + plansOnly +
+    moneyChartHtml(c, d) +
+    (items.length ? '<h3 class="sec-title">来源健康度（执行率）</h3>' + srcHealthHtml(c, d, { full: true }) : '') + plansOnly +
     walletHtml(c, d) + exclHint + specialHint;
 }
 

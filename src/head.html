@@ -284,12 +284,27 @@ td.ops{white-space:nowrap;text-align:right}
 .tbl-health td.main{min-width:175px}
 .tbl-health td.src{min-width:150px}
 .tbl-health td.bar-cell{min-width:150px;width:175px}
-/* v1.26：预算来源页的表——到账 / PO 冻结 / 账户还有挨着排，整张表不用横向滚动（列宽固定，表头和格子里的字可以换行） */
+/* v1.26 / v1.27：预算来源页的两张表——列宽固定、表头可以换行，不用横向滚动 */
 .tbl-health.full{table-layout:fixed;width:100%;max-width:1400px}
 .tbl-health.full th{white-space:normal}
-.tbl-health.full th:nth-child(1){width:110px}.tbl-health.full th:nth-child(2){width:230px}.tbl-health.full th:nth-child(3){width:150px}
-.tbl-health.full th:nth-child(4){width:112px}.tbl-health.full th:nth-child(5){width:150px}.tbl-health.full th:nth-child(6){width:126px}
-.tbl-health.full td.num{white-space:normal}
+.tbl-health.full th:nth-child(1){width:110px}.tbl-health.full th:nth-child(2){width:270px}
+/* v1.27：每个预算项的钱——左边一根堆叠条，右边一栏备注 */
+.tbl-money{table-layout:fixed;width:100%;max-width:1400px}
+.tbl-money th{white-space:normal}
+.tbl-money th:nth-child(1){width:230px}.tbl-money th:nth-child(3){width:440px}
+.tbl-money td.bar-cell{padding-top:14px;padding-bottom:14px}
+.mbar{position:relative;display:flex;height:24px;background:#f1f3f8;border-radius:5px}
+.mbar .seg{flex:0 0 auto;height:100%;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;color:#fff;overflow:hidden;white-space:nowrap}
+.mbar .seg:first-child{border-radius:5px 0 0 5px}
+.mbar .seg.a{background:#1c2333}.mbar .seg.b{background:#3b6ef5}.mbar .seg.c{background:#0d9488}
+.mbar .seg.u{background:repeating-linear-gradient(135deg,transparent 0 3px,#b6c2d6 3px 5px)}
+.mbar .mk{position:absolute;top:-5px;bottom:-5px;width:0;border-left:2px solid var(--purple)}
+.mbar .mk.p{border-color:#d97706}
+.tbl-money .mn{line-height:1.65}
+.nw{white-space:nowrap}
+.tbl-money tr.sub-plan td{background:#fbfcfe;font-size:12px}
+.mg-a{background:#1c2333}.mg-b{background:#3b6ef5}.mg-c{background:#0d9488}.mg-u{background:repeating-linear-gradient(135deg,transparent 0 3px,#b6c2d6 3px 5px)}
+.bar-legend i.mk-g{width:0;height:11px;border-left:2px solid var(--purple)}.bar-legend i.mk-p{width:0;height:11px;border-left:2px solid #d97706}
 .tbl-steps tr.gap-row td{background:var(--amber-bg)}
 .preview-line{border:1px dashed var(--line);border-radius:10px;padding:8px 14px;margin-bottom:10px;background:#fbfcfe;font-size:13px;line-height:1.7}
 /* v1.10：年初规划表的下拉、还没挂的行、多对一的规划子行、跳转时闪一下 */
