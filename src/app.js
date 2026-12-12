@@ -3181,18 +3181,34 @@ function renderOverview(c, d) {
   const loList = lo.closeL.concat(lo.spareL).sort((a, b) => b.spare - a.spare);
   const loTxt = loList.slice(0, 3).map(r => esc(r.decName) + ' ' + fmtCny(r.spare)).join('、') + (loList.length > 3 ? ' 等 ' + loList.length + ' 个预算项' : '');
   const tile = (lab, val, sub, to) => '<div class="ov-tile" data-action="goto:anchor" data-target="' + to + '"><div class="ov-top"><span class="lab">' + lab + '</span><span class="go">明细 ↓</span></div><div class="ov-val">' + val + '</div><div class="ov-sub">' + sub + '</div></div>';
+  /* 钱按花钱项目（用户 2026-12-12：「我在总览这里，我想看我有多少钱，是想分两个花钱项目来看的……我想整体看，我一共多少钱，分别在两个项目里多少，
+     冻结了多少，预计回到项目里多少，之后是多少，这样我才能算准吧」）：只有一个花钱项目时不列（那几个数写在「可支配的钱」里）。
+     每个项目一行：现在手里（可支配 = IT外包 ＋ OD 额度）→ PO 冻结（在途的 PO）→ 验收后预计返还 → 返还后手里有（现在 ＋ 返还）；最后一行合计 */
+  const projRows = (c.hasProj && c.projects.length > 1) ? c.projects.map(pk => {
+    const itw = sum(c.codes, code => ((c.per[code].byProj || {})[pk] || {}).itwRemain || 0), od = sum(c.codes, code => ((c.per[code].byProj || {})[pk] || {}).odRemain || 0);
+    const ws = Object.values(c.wallets).filter(w => w.proj === pk);
+    return { pk, itw, od, frozen: sum(ws, w => w.frozen || 0), refund: sum(ws, w => w.refund || 0), nPo: new Set(ws.reduce((a, w) => a.concat(w.pos || []), [])).size };
+  }) : [];
+  const projRest = c.remainTotal - sum(projRows, p => p.itw + p.od);   // 执行表里没分到哪个花钱项目的余额
+  const cell = (v, sub) => '<td class="num">' + (v > 500 ? fmtCny(v) : '<span class="muted">—</span>') + (sub ? '<div class="sub">' + sub + '</div>' : '') + '</td>';
+  const projHtml = projRows.length ? '<div class="ov-proj"><div class="tbl-wrap"><table class="tbl tbl-ovproj"><thead><tr><th>钱按花钱项目</th><th class="num">现在手里<div class="sub">可支配</div></th><th class="num">PO 冻结<div class="sub">在途的 PO</div></th><th class="num">验收后预计返还</th><th class="num">返还后手里有<div class="sub">现在 ＋ 返还</div></th></tr></thead><tbody>' +
+    projRows.map(p => '<tr><td><b>' + esc(p.pk) + '</b></td>' + cell(p.itw + p.od, 'IT外包 ' + fmtCny(p.itw) + (p.od > 500 ? ' · OD 额度 ' + fmtCny(p.od) : '')) + cell(p.frozen, p.frozen > 500 ? p.nPo + ' 张' : '') + cell(p.refund) + cell(p.itw + p.od + p.refund) + '</tr>').join('') +
+    (projRest > 500 ? '<tr><td><span class="muted">没分到花钱项目的</span></td>' + cell(projRest) + '<td class="num"><span class="muted">—</span></td><td class="num"><span class="muted">—</span></td>' + cell(projRest) + '</tr>' : '') +
+    '<tr class="sub-total"><td>合计</td>' + cell(c.remainTotal, 'IT外包 ' + fmtCny(itwRemain) + ' · OD 额度 ' + fmtCny(odRemain)) + cell(c.poFrozen, c.openCnt + ' 张') + cell(c.poReturn) + cell(c.remainTotal + c.poReturn) + '</tr>' +
+    '</tbody></table></div>' +
+    '<div class="ov-note">PO 冻结 = 在途的 PO 里还没执行的钱：其中约 ' + fmtCny(Math.max(0, c.poFrozen - c.poReturn)) + ' 会执行掉，' + fmtCny(c.poReturn) + ' 验收后回到手里。' + (c.poExclFrozen > 0.5 ? '剔除出决策的 PO 另冻着 ' + fmtCny(c.poExclFrozen) + '，没算在这里。' : '') + '按预算项拆开的明细在「预算来源」页。</div></div>' : '';
   el.innerHTML = '<div class="ov-head"><span class="v-lab">本期结论</span><span class="muted">截至 ' + esc(String(c.snap.date || '').slice(5)) + '</span>　<b>' + mark[v.lv] + ' ' + v.head + '</b>' +
     (ye && spareAll > 500 ? '　<span class="warn">另有 <b>' + fmtCny(spareAll) + '</b> 花不完</span>' + (loTxt ? '：' + loTxt : '') : '') + '</div>' +
     '<div class="ov-grid">' +
     tile('可支配的钱', '<span class="' + (cs ? 'c-red' : '') + '">' + fmtCny(c.remainTotal) + '</span>',
       'IT外包 ' + fmtCny(itwRemain) + ' · OD 额度 ' + fmtCny(odRemain) + (O.excessOd > 10000 ? '<span class="warn">（多余 OD ' + fmtCny(O.excessOd) + '）</span>' : '') +
-      '<br>另冻着 ' + fmtCny(c.poFrozen) + '（' + c.openCnt + ' 张），验收后返还约 ' + fmtCny(c.poReturn) + (c.poExclFrozen > 0.5 ? '；剔除的 PO 另冻着 ' + fmtCny(c.poExclFrozen) : ''), 'moneyCard') +
+      (projRows.length ? '<br>按花钱项目拆开，见下面' : '<br>另冻着 ' + fmtCny(c.poFrozen) + '（' + c.openCnt + ' 张），验收后返还约 ' + fmtCny(c.poReturn) + (c.poExclFrozen > 0.5 ? '；剔除的 PO 另冻着 ' + fmtCny(c.poExclFrozen) : '')), 'moneyCard') +
     tile('接下来要花', (ye ? '到年底 ' : '') + '<b>' + fmtCny(spend) + '</b>', spendTxt + '<br>' + okTxt + janTxt, 'moneyCard') +
     tile('预算到账', un > 500 ? '<span class="c-amber">未到账 ' + fmtCny(un) + '</span>' : '<span class="c-green">✓ 都到了</span>',
       '规划 ' + fmtCny(c.planCnyTotal) + ' · 已到账 ' + fmtCny(c.availTotal) + '（含往年结转）' + (un > 500 ? '<br>' + unN + ' 条规划还没到账' + (d.baList.length ? '，' + d.baList.length + ' 条要催' : '') : ''), 'planCard') +
     tile('执行率', '预计年底 <span class="' + foreCls + '">' + fmtPct(c.forecastRate) + '</span>',
       '现在 ' + fmtPct(c.execRate) + ' → 目标 ' + fmtPct(tgt) + '<br>' + (d.assessed ? d.hit + '/' + d.assessed + ' 个预算项年底能达标' : '没有设考核目标的预算项') + (miss.length ? '，<span class="bad">到不了的差 ' + fmtCny(sum(miss, r => r.short)) + '</span>' : ''), 'srcHealth') +
-    '</div>';
+    '</div>' + projHtml;
 }
 /* ---- 要处理的（v1.21，用户 2026-12-07：「其他的可能平时没啥风险，但是比如催 BA 的这个，我下个月下完之后都没有钱了，那就是有风险了，
    需要弹出来催 BA 要钱，这个希望能够做成动态的，平时不出现，有风险就弹出来」）。
