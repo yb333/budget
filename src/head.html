@@ -299,13 +299,14 @@ td.ops{white-space:nowrap;text-align:right}
 .tbl-money th{white-space:normal}
 .tbl-money th:nth-child(1){width:230px}.tbl-money th:nth-child(3){width:440px}
 .tbl-money td.bar-cell{padding-top:14px;padding-bottom:14px}
-.mbar{position:relative;display:flex;height:24px;background:#f1f3f8;border-radius:5px}
+.mbar-wrap{position:relative}
+.mbar{display:flex;width:92%;height:24px;background:#f1f3f8;border-radius:5px}
 .mbar .seg{flex:0 0 auto;height:100%;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;color:#fff;overflow:hidden;white-space:nowrap}
 .mbar .seg:first-child{border-radius:5px 0 0 5px}
 .mbar .seg.a{background:#1c2333}.mbar .seg.b{background:#3b6ef5}.mbar .seg.c{background:#0d9488}
 .mbar .seg.u{background:repeating-linear-gradient(135deg,transparent 0 3px,#b6c2d6 3px 5px)}
-.mbar .mk{position:absolute;top:-5px;bottom:-5px;width:0;border-left:2px solid var(--purple)}
-.mbar .mk.p{border-color:#d97706}
+.mbar-wrap .mk{position:absolute;top:-5px;bottom:-5px;width:0;border-left:2px solid var(--purple)}
+.mbar-wrap .mk.p{border-color:#d97706}
 .tbl-money .mn{line-height:1.65}
 /* v1.28：条下面的细条 = 规模（所有预算项同一个比例） */
 .sbar2{height:6px;margin-top:6px;background:#eef1f6;border-radius:3px;overflow:hidden;white-space:nowrap}

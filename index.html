@@ -299,13 +299,14 @@ td.ops{white-space:nowrap;text-align:right}
 .tbl-money th{white-space:normal}
 .tbl-money th:nth-child(1){width:230px}.tbl-money th:nth-child(3){width:440px}
 .tbl-money td.bar-cell{padding-top:14px;padding-bottom:14px}
-.mbar{position:relative;display:flex;height:24px;background:#f1f3f8;border-radius:5px}
+.mbar-wrap{position:relative}
+.mbar{display:flex;width:92%;height:24px;background:#f1f3f8;border-radius:5px}
 .mbar .seg{flex:0 0 auto;height:100%;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;color:#fff;overflow:hidden;white-space:nowrap}
 .mbar .seg:first-child{border-radius:5px 0 0 5px}
 .mbar .seg.a{background:#1c2333}.mbar .seg.b{background:#3b6ef5}.mbar .seg.c{background:#0d9488}
 .mbar .seg.u{background:repeating-linear-gradient(135deg,transparent 0 3px,#b6c2d6 3px 5px)}
-.mbar .mk{position:absolute;top:-5px;bottom:-5px;width:0;border-left:2px solid var(--purple)}
-.mbar .mk.p{border-color:#d97706}
+.mbar-wrap .mk{position:absolute;top:-5px;bottom:-5px;width:0;border-left:2px solid var(--purple)}
+.mbar-wrap .mk.p{border-color:#d97706}
 .tbl-money .mn{line-height:1.65}
 /* v1.28：条下面的细条 = 规模（所有预算项同一个比例） */
 .sbar2{height:6px;margin-top:6px;background:#eef1f6;border-radius:3px;overflow:hidden;white-space:nowrap}
@@ -3486,15 +3487,18 @@ function moneyChartHtml(c, d) {
     const snapRow = (s && c.snap.rows[r.code]) || null, carry = snapRow ? ((snapRow.itw.prior || 0) + (snapRow.od.prior || 0)) : 0;
     const frozen = r.code ? sum(Object.values(c.wallets).filter(w => w.code === r.code), w => w.frozen || 0) : 0;   // 这个预算项在途的 PO 冻结（各花钱项目合计）
     const left = r.funds, plan = r.planCny || 0, un = r.un || 0, tol = r.tol || 500;
-    const tot = Math.max(plan, granted, r.exec + frozen + left, 1) * 1.04;
+    // 上面这根条每一行一样长（条的长短只在行内比，各项之间不比）：它 = 已执行 ＋ PO 冻结 ＋ 账户还有 ＋ 未到账，占轨道的 92%，竖线按同一个比例画
+    //（用户 2026-12-14：「第二行的那个图的长度好像比别的长」——原来每行的比例尺是 max(规划, 到账, 三段之和) × 1.04，四段加起来超过它的行就比别人长）
+    const sm = Math.max(0, r.exec + frozen + left + un);
+    const tot = sm > 0 ? sm / 0.92 : 1;   // 轨道的比例尺
     const lblW = t => t.split('').reduce((a, ch) => a + (/[\u4e00-\u9fff]/.test(ch) ? 12 : 7.6), 0) + 10;   // 一段金额文字大概多宽
-    const seg = (cls, v, name) => { if (!(v > 0)) return ''; const w = v / tot, t = fmtCny(v); return '<div class="seg ' + cls + '" style="width:' + (w * 100).toFixed(2) + '%" title="' + name + ' ' + t + '">' + (cls !== 'u' && w * 500 >= lblW(t) ? t : '') + '</div>'; };   // 段够宽才写金额（条按 500px 估）
-    const pg = granted / tot * 100, pp = plan / tot * 100;
+    const seg = (cls, v, name) => { if (!(v > 0)) return ''; const w = v / sm, t = fmtCny(v); return '<div class="seg ' + cls + '" style="width:' + (w * 100).toFixed(2) + '%" title="' + name + ' ' + t + '">' + (cls !== 'u' && w * 500 >= lblW(t) ? t : '') + '</div>'; };   // 段够宽才写金额（条按 500px 估）
+    const pg = Math.min(100, granted / tot * 100), pp = Math.min(100, plan / tot * 100);   // 超出条的部分落在右边那 8% 里，再多就顶到头
     const mks = (plan > 0 && granted > 0 && Math.abs(pg - pp) < 1.2)   // 到账线和规划线挨得太近就合成一根（悬停看两个数）
       ? '<i class="mk g" style="left:' + pg.toFixed(2) + '%" title="到账 ' + fmtCny(granted) + ' · 规划 ' + fmtCny(plan) + '"></i>'
       : (granted > 0 && pg < 98.5 ? '<i class="mk g" style="left:' + pg.toFixed(2) + '%" title="到账 ' + fmtCny(granted) + '"></i>' : '') +
         (plan > 0 && pp < 98.5 ? '<i class="mk p" style="left:' + pp.toFixed(2) + '%" title="规划 ' + fmtCny(plan) + '"></i>' : '');
-    const bar = '<div class="mbar">' + seg('a', r.exec, '已执行') + seg('b', frozen, 'PO 冻结') + seg('c', left, '账户还有') + seg('u', un, '未到账') + mks + '</div>';
+    const bar = '<div class="mbar-wrap"><div class="mbar">' + seg('a', r.exec, '已执行') + seg('b', frozen, 'PO 冻结') + seg('c', left, '账户还有') + seg('u', un, '未到账') + '</div>' + mks + '</div>';
     // 下面细条：规模。所有预算项同一个比例，实心 = 到账、斜纹 = 未到账——上面的条按各项自己的数定长，比不出谁多谁少
     // （用户 2026-12-10：「这么看确实一眼看不出来预算之间的多与少哈，你可以像个办法，能够把这个也能体现出来，当前这个图挺好了，我理解也不用大改」）
     const szG = Math.min(granted, maxAll) / maxAll * 100, szU = Math.max(0, Math.min(plan - granted, un, maxAll - granted)) / maxAll * 100;
@@ -3527,7 +3531,7 @@ function moneyChartHtml(c, d) {
     items.map(rowHtml).join('') + '</tbody></table></div>' +
     '<div class="bar-legend"><span><i class="mg-a"></i>已执行</span><span><i class="mg-b"></i>PO 冻结</span><span><i class="mg-c"></i>账户还有</span><span><i class="mg-u"></i>未到账</span><span class="sep">｜</span><span><i class="lg-s2"></i>下面细条：到账（各项之间比长短）</span>' +
     '<span class="sep">｜</span><span><i class="lg-mk mk-g"></i>到账</span><span><i class="lg-mk mk-p"></i>规划</span></div>' +
-    '<div class="muted" style="margin-top:4px">上面的条看这个预算项的钱怎么分的：总长按它自己的数定，各项之间不比长短；下面的细条看规模：所有预算项同一个比例（到账，斜纹是未到账）。PO 冻结有时比平台从余额里扣掉的「在途预测」多一点，这时上面的条会比到账线长出一小截：多出的钱冻在 PO 里，平台仍算在余额里。</div>';
+    '<div class="muted" style="margin-top:4px">上面的条看这个预算项的钱怎么分的：每一行一样长，各项之间不比长短；下面的细条看规模：所有预算项同一个比例（到账，斜纹是未到账）。PO 冻结有时比平台从余额里扣掉的「在途预测」多一点，这时上面的条会比到账线长出一小截：多出的钱冻在 PO 里，平台仍算在余额里。</div>';
 }
 // 钱包 = 花钱项目 × 预算项（下 PO、OD 扣减都落在钱包上）。执行表的余额按花钱项目各有一份；在途冻结按钱包记
 function walletHtml(c, d) {
@@ -3571,6 +3575,23 @@ function walletHtml(c, d) {
      ✓ 照做就没事：考核来源年底都达标，钱到年底也够
      ⚠ 照做，再把下面的事处理掉就没事：到不了目标的差的钱都是还没到账的；钱会不够，但有可等的钱（规划了没到账的、冻在 PO 里的）
      ✗ 照做也不行：有来源的钱只能靠再挂 OD 花、或钱都到了也不够；钱不够又没有可等的 ---- */
+// 要申请钱的规划（本年度有规划、平台上还没有数据时，放在首页最上面）。
+// 用户 2026-12-14：「我们现在开启27年，虽然还没有关联上it项目（因为it项目现在一个钱都没有申请进来），但是对于我预算管理来说，这就是我要看到的风险哇，
+// 而且我到时候会看哪些项目要申请钱的」——原来这个状态下首页只有「新年测算」，总览整个不显示，规划只在预算来源页里列了一张表
+function applyListHtml(c, m) {
+  const live = c.plansY.filter(p => !p.dead && wusdOf(p) > 0), dead = c.plansY.length - live.length;
+  if (!live.length) return '';
+  const cny = p => wusdOf(p) * 10000 * m.fxRate, tot = sum(live, cny), noCode = live.filter(p => !p.code).length;
+  const tg = p => p.target != null ? (p.target === 0 ? '<span class="muted">不考核</span>' : fmtPct(p.target)) : '<span class="muted">默认 ' + fmtPct(m.execRateTarget) + '</span>';
+  return '<div class="card" id="applyCard" style="border-left:4px solid var(--red)">' +
+    '<div class="card-title">要申请钱的规划<span class="card-sub">平台上还没有 ' + c.Y + ' 年的数据 · 钱一分没到，先按规划去申请；到账并导入后，这里换成总览</span></div>' +
+    '<div class="ins-sub"><b>' + live.length + '</b> 条规划，共 <b>' + fmtCny(tot) + '</b>，都还没到账' + (noCode ? '；其中 <span class="warn">' + noCode + ' 条还没挂 IT 预算项</span>——平台上出现以后，到年初规划表里挂上，到账才认得出来' : '') + (dead ? '；另有 ' + dead + ' 条已标失效，不算' : '') + '</div>' +
+    '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>规划</th><th class="num">金额</th><th class="num">目标</th><th>IT 预算项</th><th>要申请</th></tr></thead><tbody>' +
+    live.map(p => '<tr><td><a class="lnk" data-action="goto:anchor" data-target="plan-' + esc(p.id) + '" title="点到年初规划表里改（名称、金额、目标、挂在哪个 IT 预算项）">' + esc(p.name) + '</a>' + (p.planProject ? '<div class="sub muted">' + esc(p.planProject) + '</div>' : '') + '</td>' +
+      '<td class="num">' + fmtCny(cny(p)) + '<div class="sub">' + fmtWusd(wusdOf(p)) + ' 万美金</div></td><td class="num">' + tg(p) + '</td>' +
+      '<td>' + (p.code ? '已挂 <b>' + esc(p.code) + '</b><div class="sub muted">平台上还没出现</div>' : '<span class="warn">还没挂</span>') + '</td><td class="num"><b>' + fmtCny(cny(p)) + '</b></td></tr>').join('') +
+    '<tr class="sub-total"><td>合计</td><td class="num">' + fmtCny(tot) + '</td><td></td><td></td><td class="num">' + fmtCny(tot) + '</td></tr></tbody></table></div></div>';
+}
 function buildVerdict(c, d) {
   if (!d || !c.snap) return null;
   const O = d.od, J = d.jan;
@@ -3811,7 +3832,7 @@ function renderNow() {
       : '结论：按现在的团队全年要花 ' + fmtCny(F) + '，超过按目标的额度 <b style="color:var(--red)">' + fmtCny(-G) + '</b>' + (F > A ? '，已经超过规划合计 ' + fmtCny(A) : '') + '——' + cutTxt(-G, perPo, hcPo, perOd, hcOd) + '；或者调低目标（每降 1 个百分点约 ' + fmtCny(assessedCny / 100) + '）。';
     let cum = 0;
     const ny = $('#newYearBox');
-    if (ny) ny.innerHTML = '<div class="card" style="border-left:4px solid var(--blue);margin-top:16px"><div class="card-title">新年测算<span class="card-sub">' + Y + ' 年度还没有平台数据 · 按规划、各来源目标和现在的团队（含变动计划）估算</span></div>' +
+    if (ny) ny.innerHTML = applyListHtml(c, m) + '<div class="card" style="border-left:4px solid var(--blue);margin-top:16px"><div class="card-title">新年测算<span class="card-sub">' + Y + ' 年度还没有平台数据 · 按规划、各来源目标和现在的团队（含变动计划）估算</span></div>' +
       '<div class="kpi-grid" style="margin-top:6px">' +
       tileK('规划合计', fmtCny(A), '按各来源目标要花掉 <b>' + fmtCny(B) + '</b>；达标后最多能留 <b>' + fmtCny(C) + '</b> 给后年 1 月') +
       tileK('PO 团队', hcPo + ' 人', team.length ? '全年 <b>' + fmtCny(D) + '</b>' + (perPo ? '，人均 ' + fmtCny(perPo) + '/年' : '') : '还没有团队配置') +
@@ -4052,7 +4073,7 @@ function renderBudget() {
       '<br><span class="muted">总体执行率</span> <b>' + fmtPct(c.execRate) + '</b> → 预计年底 <b>' + fmtPct(c.forecastRate) + '</b>（加权目标 ' + fmtPct(tgtAll) + '）　｜　规划 ' + fmtCny(c.planCnyTotal) + ' · 已到账 ' + fmtCny(c.availTotal) + ' · 已执行 ' + fmtCny(c.execTotal) + '（IT外包 ' + fmtCny(c.itwExec) + ' · OD ' + fmtCny(c.odExec) + '）· PO 冻结 ' + fmtCny(c.poFrozen) + (c.poExclFrozen > 0.5 ? '（剔除的另冻着 ' + fmtCny(c.poExclFrozen) + '）' : '') + ' · 账户还有 ' + fmtCny(c.remainTotal)
     : '';
   const plansOnly = (!c.snap && c.plansY.length)
-    ? '<h3 class="sec-title">年初规划<span class="muted">　平台上还没有数据，导入后这里按预算来源列出健康度和钱包</span></h3><div class="tbl-wrap"><table class="tbl"><thead><tr><th>规划名称</th><th>IT 预算项</th><th class="num">金额（万美金）</th><th class="num">折合 ¥</th><th class="num">目标</th><th>所属花钱项目</th></tr></thead><tbody>' +
+    ? '<h3 class="sec-title">年初规划<span class="muted">　平台上还没有数据：<b>' + c.plansY.filter(p => !p.dead && wusdOf(p) > 0).length + '</b> 条规划共 <b>' + fmtCny(c.plansY.filter(p => !p.dead && wusdOf(p) > 0).reduce((a, p) => a + wusdOf(p) * 10000 * c.fx, 0)) + '</b> 都还没到账，要去申请；导入后这里按预算来源列出健康度和钱包</span></h3><div class="tbl-wrap"><table class="tbl"><thead><tr><th>规划名称</th><th>IT 预算项</th><th class="num">金额（万美金）</th><th class="num">折合 ¥</th><th class="num">目标</th><th>所属花钱项目</th></tr></thead><tbody>' +
       c.plansY.map(p => '<tr' + (p.dead ? ' style="opacity:.5"' : '') + '><td><b>' + esc(p.name) + '</b>' + (p.dead ? ' <span class="tag t-gray">预算下不来</span>' : '') + '</td><td>' + esc(p.code || '') + (p.code ? '' : ' <span class="muted">还没挂</span>') + '</td><td class="num">' + fmtWusd(wusdOf(p)) + '</td><td class="num">' + fmtCny(wusdOf(p) * 10000 * c.fx) + '</td><td class="num">' + (p.target == null ? '<span class="muted">默认</span>' : p.target === 0 ? '<span class="muted">不考核</span>' : fmtPct(p.target)) + '</td><td class="muted">' + esc(p.planProject || '—') + '</td></tr>').join('') + '</tbody></table></div>'
     : '';
   // 特殊项：平台上的两个固定项目，本来就不关联规划、不参与计算（只在表下说明，不报风险）
