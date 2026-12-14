@@ -234,7 +234,7 @@ const parseVerOf = s => Object.assign({ po: 0, exec: 1, team: 1, grants: 1 }, (s
 const parseVerNeed = () => PARSE_KEYS.filter(k => parseVerOf(state)[k] !== PARSE_VER[k]);
 const parseVerMark = kinds => { if (!(kinds && kinds.length)) return; state.parseVer = Object.assign(parseVerOf(state)); kinds.forEach(k => { state.parseVer[k] = PARSE_VER[k]; }); };
 // 这一类有没有数据可重读（团队配置可能是手工录入的，不在数据集里也不提示）
-const parseKindHasData = k => k === 'po' ? Object.keys(state.poDataByYear || {}).some(y => ((((state.poDataByYear || {})[y] || {}).rows) || []).length > 0) : k === 'exec' ? (state.execSnaps || []).length > 0 : k === 'grants' ? Object.keys(((state.grantData || {}).byProject) || {}).length > 0 : false;
+const parseKindHasData = k => k === 'po' ? Object.keys(state.poDataByYear || {}).some(y => ((((state.poDataByYear || {})[y] || {}).rows) || []).length > 0) : k === 'exec' ? (state.execSnaps || []).length > 0 : k === 'grants' ? (Object.keys(((state.grantData || {}).byProject) || {}).length > 0 || Object.keys(((state.grantData || {}).byYear) || {}).some(y => Object.keys((((state.grantData || {}).byYear || {})[y]) || {}).length > 0)) : false;
 // 这次扫描要读哪些文件：新文件全要；解析规则变了的类别，文件没变也要重读。
 // known[签名] 记着每个文件上次识别成的类型（po / exec / team / unknown / error）；更早的记录只有一个 1，类型未知，需要读一下才知道
 function pickScanFiles(files, known, sigOf, verNeed) {
@@ -341,7 +341,7 @@ function importParsed(items) {
   const before = {
     po: poPrev && (poPrev.rows || []).length ? { at: poPrev.updatedAt, asOf: poPrev.asOf, rows: poPrev.rows } : null,
     exec: latestExecRows() ? execCompact(latestExecRows()) : null,
-    grants: JSON.parse(JSON.stringify((state.grantData || {}).byProject || {})), grantsOk: !!(state.grantData && Object.keys(state.grantData.byProject || {}).length),
+    grants: JSON.parse(JSON.stringify(grantEntriesAll())), grantsOk: grantEntriesAll().length > 0,
     team: JSON.stringify([state.team, state.teamPlan]), teamOk: (state.team || []).length > 0
   };
   const prevAt = state.lastImportAt || '';
@@ -390,13 +390,13 @@ function importParsed(items) {
     team.tNotes.forEach(n => parts.push('ℹ️ ' + n));
     kinds.push('team');
   }
-  // 预算授予流水：每个项目文件夹取最新的一份
+  // 预算授予流水：每个项目文件夹取最新的一份；按年存（文件里「年度」列出现最多的那一年，没有年度列就归到当前选中的年度）
   const gBy = {};
   grantFiles.forEach(f => { if (!gBy[f.project] || latest([gBy[f.project], f]) === f) gBy[f.project] = f; });
-  state.grantData = state.grantData || { byProject: {} };
   Object.values(gBy).forEach(f => {
-    state.grantData.byProject[f.project] = { updatedAt: todayStr(), rows: f.rows, prev: state.grantData.byProject[f.project] || null };
-    parts.push('📄 ' + f.name + '（预算授予' + (f.project ? '·' + f.project : '') + '）：' + f.rows.length + ' 行');
+    const gy = grantYearOf(f.rows) || Y, store = grantDataOf(gy);
+    store[f.project] = { updatedAt: todayStr(), rows: f.rows, prev: store[f.project] || null };
+    parts.push('📄 ' + f.name + '（预算授予' + (f.project ? '·' + f.project : '') + '）：' + f.rows.length + ' 行' + (grantYearOf(f.rows) ? '，年度 ' + gy : '') + (gy !== Y ? '——归到 ' + gy + ' 年；现在看的是 ' + Y + ' 年，切到 ' + gy + ' 年才看得到' : ''));
     kinds.push('grants');
   });
   const poBy = {};
@@ -444,7 +444,7 @@ function importParsed(items) {
     const after = {
       po: poChosen.length ? { at: todayStr(), asOf, rows: state.poDataByYear[Y].rows } : null,
       exec: execFiles.length && latestExecRows() ? execCompact(latestExecRows()) : null,
-      grants: Object.keys(gBy).length ? state.grantData.byProject : null,
+      grants: Object.keys(gBy).length ? grantEntriesAll() : null,
       team: JSON.stringify([state.team, state.teamPlan])
     };
     changes = state.changes = { at: todayStr(), prevAt, items: detectImportChanges(before, after) };
@@ -530,7 +530,7 @@ function defaultState() {
     years: { [y]: defaultYearParams() },
     plans: [],          // {id, year, code, name, amountW, target, planProject, dead, note}  code 可空，平台授予后关联
     grantLogs: [],      // {date, code, amountCny, note}      授予流水（辅助，按日期自然分年）
-    grantData: { byProject: {} }, grantAttr: {},   // 授予流水的规划归属：{授予单号|编码: 规划 id}
+    grantData: { byYear: {} }, grantAttr: {},   // grantData：授予流水按年存，byYear[年][项目] = {updatedAt, rows, prev}；grantAttr = 授予流水的规划归属：{授予单号|编码: 规划 id}
    // 平台导出的预算授予流水：byProject[项目] = {updatedAt, rows, prev}
     changes: null, changeLog: [], lastImportAt: '',   // 本次导入相比上次发现了什么 / 历次记录 / 上次导入日期
     team: [],           // {id, kind:'po'|'od', name, headcount, rate, poGroup}  团队配置（跨年沿用；poGroup=归哪张 PO）
@@ -702,6 +702,25 @@ function parseGrantRows(rows) {
   });
   return out;
 }
+/* ---- 授予流水按年存。用户 2026-12-14：「27年我应该是还没有任何授予流水的，为啥我现在切换到27年会有相关的内容呢」——
+   执行表按导入日期、PO 明细按年分开存，只有授予流水原来只有一个位置、不分年：切到哪一年看到的都是同一份，导入新一年的文件还会把上一年的覆盖掉；
+   计算里用到的两处（按规划拆到账、授予流水和执行表对账）也是拿全部行在算。现在按年存：state.grantData.byYear[年][项目] = {updatedAt, rows, prev}。
+   一个文件属于哪一年 = 它「年度」列里出现最多的那一年（示例文件里往年结转那行写的也是导出年度）；没有年度列就归到当前选中的年度 ---- */
+const grantYearOf = rows => { const cnt = {}; (rows || []).forEach(r => { const y = String(r.yr || '').replace(/\D/g, '').slice(0, 4); if (y) cnt[y] = (cnt[y] || 0) + 1; }); return Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a])[0] || ''; };
+// 某一年的授予流水：{ 项目: { updatedAt, rows, prev } }。旧数据（不分年的 byProject）第一次用到时整体归到文件里的年度，没有年度就归到导入那一年
+function grantDataOf(y) {
+  const g = state.grantData = state.grantData || {};
+  if (!g.byYear && g.byProject && Object.keys(g.byProject).length) {
+    const all = [].concat(...Object.values(g.byProject).map(x => (x && x.rows) || []));
+    const yr = grantYearOf(all) || String(Object.values(g.byProject).map(x => (x && x.updatedAt) || '').sort().pop() || curYear()).slice(0, 4);
+    g.byYear = {}; g.byYear[yr] = g.byProject; delete g.byProject;
+  }
+  g.byYear = g.byYear || {};
+  return g.byYear[y] || (g.byYear[y] = {});
+}
+const grantEntriesOf = y => Object.values(grantDataOf(y)).filter(g => g && (g.rows || []).length);   // 某一年里有内容的那些（按花钱项目）
+const grantEntriesAll = () => { if (state.grantData && state.grantData.byProject && !state.grantData.byYear) grantDataOf(curYear()); const by = (state.grantData || {}).byYear || {}; return Object.keys(by).reduce((a, y) => a.concat(Object.values(by[y] || {}).filter(x => x && (x.rows || []).length)), []); };   // 所有年份的（导入前后比对用）
+
 /* ---- 两次导入之间的变化识别 ----
    快照 = 一次导入（平台导出都是全年全量，一次导入就带进了这段时间发生的所有事）；事件 = 两次导入之间的差。
    每类数据只和"它自己上一次导入"比：PO 明细（新下的、验收关闭的、执行增加）、执行表（OD 扣减、到账）、
@@ -2027,7 +2046,7 @@ function calc() {
          PO 冻结的钱是已经到账的，只是被冻住了，归「催验收」——和催 BA 是两件事。
          多条规划挂同一个 IT 预算项时，钱在平台上是合在一起的：合计按 IT 预算项算；要分到每条规划，只能靠平台授予流水（授予单号）里的「归哪条规划」 ---- */
   const flowRows = {};
-  Object.values((state.grantData || {}).byProject || {}).forEach(g => (g.rows || []).forEach(r => { if (r.code) (flowRows[r.code] = flowRows[r.code] || []).push(r); }));
+  grantEntriesOf(Y).forEach(g => (g.rows || []).forEach(r => { if (r.code) (flowRows[r.code] = flowRows[r.code] || []).push(r); }));   // 只用当前年度的授予流水
   const gAttr = state.grantAttr || {};
   const planGrant = {};      // 规划 id → { got 已到账, plan 规划金额, un 未到账, tol 零头, split 能不能按规划拆, noAttr 这一项里还没选归属的授予 }
   const noAttrByCode = {};   // IT 预算项 → 授予流水里还没选「归哪条规划」的金额
@@ -2242,7 +2261,7 @@ shortList.forEach(x => { const r = srcRows.find(y => y.code === x.code && y.decN
     const logs = {};
     state.grantLogs.filter(g => inYear(g.date, Y)).forEach(g => { if (g.code) logs[g.code] = (logs[g.code] || 0) + (g.amountCny || 0); });
     const gImp = {}, gItw = {}, gOd = {};
-    Object.values((state.grantData || {}).byProject || {}).forEach(g => (g.rows || []).forEach(r => {
+    grantEntriesOf(Y).forEach(g => (g.rows || []).forEach(r => {
       if (!r.code) return;
       const v = ((r.itw || 0) + (r.od || 0)) || (r.total || 0);
       gImp[r.code] = (gImp[r.code] || 0) + v; gItw[r.code] = (gItw[r.code] || 0) + (r.itw || 0); gOd[r.code] = (gOd[r.code] || 0) + (r.od || 0);
@@ -3567,7 +3586,7 @@ function renderBudget() {
   wrap.innerHTML = (sum ? '<div class="sum-line">' + sum + '</div>' : '') +
     moneyChartHtml(c, d) +
     (items.length ? '<h3 class="sec-title">来源健康度（执行率）</h3>' + srcHealthHtml(c, d, { full: true }) : '') + plansOnly +
-    walletHtml(c, d) + exclHint + specialHint;
+    walletHtml(c, d) + exclHint + specialHint + '<div style="margin-top:16px">' + grantFlowHtml(c, c.Y) + '</div>';
 }
 
 /* ================= 渲染：PO ================= */
@@ -3685,7 +3704,7 @@ function recordImportLog(c) {
 }
 
 /* ================= 渲染：数据管理 ================= */
-// 数据从哪来、存在哪、新不新（状态面板）→ 年初规划 → 团队与需求测算、参数 → 决策设置（锚定、剔除）→ 授予流水
+// 数据从哪来、存在哪、新不新（状态面板）→ 年初规划 → 团队与需求测算、参数 → 决策设置（锚定、剔除）。授予流水不在这里，在「预算来源」页最下面（grantFlowHtml）
 let paramSavedAt = 0;
 const smallBtn = (action, txt, cls, extra) => '<button class="btn small ' + (cls || '') + '" data-action="' + action + '"' + (extra || '') + '>' + txt + '</button>';
 // 参数改完自动保存（和规划表一样）。在原有年度参数上改这几项：剔除名单、OD 锚定项目等其他设置要留着
@@ -3717,7 +3736,7 @@ function renderData() {
   /* ---- 数据与文件：状态面板 ---- */
   const freq = state.meta.updateFreqDays || 14, t = todayStr();
   const upd = k => { const dd = (state.updatedAt || {})[k]; if (!dd) return { txt: '<span class="bad">还没导入</span>', stale: true }; const days = daysBetween(dd, t); return { txt: esc(dd) + (days > freq ? ' <span class="bad">（' + days + ' 天前）</span>' : ''), stale: days > freq }; };
-  const gUpd = Object.values((state.grantData || {}).byProject || {}).map(g => g.updatedAt || '').sort().pop() || '';
+  const gUpd = grantEntriesOf(Y).map(g => g.updatedAt || '').sort().pop() || '';   // 当前年度的授予流水是什么时候导入的
   const pvNeed = parseVerNeed().filter(parseKindHasData);
   const pvNames = pvNeed.map(k => PARSE_NAME[k]).join('、');
   const pvNoFile = pvNeed.length > 0 && pvNeed.every(k => (state.parseVerNoFile || []).indexOf(k) >= 0);   // 数据集文件夹里没有这类文件（以前是手动导入的）
@@ -3781,7 +3800,7 @@ function renderData() {
       else if (!s) plat = '<span class="tag t-amber">平台上还没出现</span><div class="sub bad">规划 ' + fmtCny(g.plan) + ' 都还没到账——催 BA</div>';
       else {
         plat = ((share[p.code] || []).length > 1 && !g.split ? '<span class="muted">和别的规划共用，到账只能看合计</span>' : '到账 <b>' + fmtCny(g.got) + '</b> / ' + fmtCny(g.plan)) +
-          (g.noAttr > 500 ? '<div class="sub warn">有 ' + fmtCny(g.noAttr) + ' 的授予还没选归哪条规划（见下面「授予流水」）</div>' : '') +
+          (g.noAttr > 500 ? '<div class="sub warn">有 ' + fmtCny(g.noAttr) + ' 的授予还没选归哪条规划（<a class="lnk" data-gotab="budget">去「预算来源」页的授予流水里选</a>）</div>' : '') +
           (g.split ? (g.un > g.tol ? '<div class="sub bad">未到账 ' + fmtCny(g.un) + '</div>' : '<div class="sub" style="color:var(--green)">✓ 都到了</div>') : '') +
           '<div class="sub">执行 ' + fmtPct(s.execRate) + (r && r.assessed ? ' → 年底 ' + fmtPct(r.rate) : '') + '</div>';
       }
@@ -3902,14 +3921,20 @@ function renderData() {
     (poEx.length ? '<div class="ex-list">' + poEx.map(no => '<span class="ex-item"><b>' + esc(no) + '</b> ' + esc((c.poExclAgg[no] || {}).resName || '') + ' ' + smallBtn('po:exclDel', '恢复', 'ghost', ' data-key="' + esc(no) + '"') + '</span>').join('') + '</div>'
       : '<div class="muted">没有。首页决策卡「已下」的旁边、PO 台账每一行的末尾都可以剔除。</div>');
 
-  /* ---- 授予流水：以平台导出的预算授予文件为准（数据集里自动导入）。以前手工记的留作兜底：某个来源没有平台文件时用它核对 ---- */
-  const gw = $('#grantTableWrap');
+}
+
+// 授予流水（当前年度）：以平台导出的预算授予文件为准（数据集里自动导入），以前手工记的留作兜底。放在「预算来源」页最下面、默认折着——
+// 它是「每个预算项的钱」里到账的明细（原来在数据管理的最下面；用户 2026-12-14：「我觉得这个授予流水在现在的这个位置，是否合适呢」）。
+// 多对一时每一笔可以选「归哪条规划」，有没选的就默认展开
+function grantFlowHtml(c, Y) {
   const gRows = [];
-  Object.entries((state.grantData || {}).byProject || {}).forEach(([pk, g]) => (g.rows || []).forEach(r => gRows.push(Object.assign({ proj: pk }, r))));
+  Object.entries(grantDataOf(Y)).forEach(([pk, g]) => (g.rows || []).forEach(r => gRows.push(Object.assign({ proj: pk }, r))));   // 只列当前年度的
   const attr = state.grantAttr || {};
   const merged = c.codes.filter(code => c.per[code].plan && c.per[code].plan.merged);   // 多条规划对应系统里同一个预算项的
   const plansOfCode = code => (c.per[code].plan && c.per[code].plan.plans) || [];
   const logs = [...(state.grantLogs || [])].filter(g => inYear(g.date, Y)).sort((a, b) => a.date < b.date ? 1 : -1);
+  if (!gRows.length && !logs.length) return '';   // 这一年既没有平台上的授予文件、也没有手工记的：不显示
+  const m = yearParams(Y), noAttr = merged.some(code => gRows.some(r => r.code === code && !/以前年度/.test(r.note) && !attr[r.docNo + '|' + r.code]));   // 有没选归属的授予
   let gHtml = '';
   if (gRows.length) {
     const byCode = {};
@@ -3925,10 +3950,10 @@ function renderData() {
           ? '<select data-grantattr="' + esc(r.docNo + '|' + r.code) + '"><option value="">未选</option>' + plansOfCode(r.code).map(p => '<option value="' + esc(p.id) + '"' + (attr[r.docNo + '|' + r.code] === p.id ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('') + '</select>'
           : '<span class="muted">—</span>') + '</td>' : '') + '</tr>').join('') + '</tbody></table></div>' +
       (merged.length ? '<div class="muted" style="margin-top:6px">一个预算项对应多条规划时：按授予邮件里写的规划归属，给每一笔选一下归哪条规划（执行率还是按系统里的预算项看）。</div>' : '');
-  } else gHtml = '<div class="empty">数据集里还没有预算授予文件。从平台导出「预算授予」（按花钱项目），放进对应花钱项目的子文件夹，打开看板自动导入。</div>';
+  }
   if (logs.length) gHtml += '<details class="fold"><summary>以前手工记的授予（兜底，' + logs.length + ' 笔）</summary><div class="muted" style="margin:4px 0">某个来源没有平台上的授予文件时，用它和执行表核对；有平台文件的以平台为准。</div><table class="tbl"><thead><tr><th>日期</th><th>预算来源</th><th class="num">金额</th><th>备注</th></tr></thead><tbody>' +
     logs.map(g => '<tr><td>' + esc(g.date) + '</td><td>' + esc(g.code) + ' <span class="muted">' + esc(c.snap && c.snap.rows[g.code] ? c.snap.rows[g.code].name : '') + '</span></td><td class="num">' + fmtCny(g.amountCny) + '</td><td class="muted">' + esc(g.note || '') + '</td></tr>').join('') + '</tbody></table></details>';
-  gw.innerHTML = gHtml;
+  return foldHtml('grantFlow', '授予流水（' + Y + ' 年）<span class="muted">　' + (gRows.length ? '共 ' + gRows.length + ' 行' : '还没有导入平台上的预算授予文件') + (logs.length ? '，另有以前手工记的 ' + logs.length + ' 笔' : '') + '</span>' + (noAttr ? '　<span class="bad">有授予还没选归哪条规划</span>' : ''), gHtml, noAttr, 'sec');
 }
 /* ================= 弹窗 ================= */
 function openModal(inner) {
@@ -4405,6 +4430,8 @@ document.addEventListener('toggle', e => {   // 折叠块：记下展开状态�
 document.addEventListener('click', e => {
   const navBtn = e.target.closest('#tabNav button[data-tab]');
   if (navBtn) { switchTab(navBtn.dataset.tab); return; }
+  const goTab = e.target.closest('[data-gotab]');   // 从别的页跳到某一页的某个折叠块（现在只有年初规划表 →「预算来源」页的授予流水）
+  if (goTab) { renderBudget(); switchTab(goTab.dataset.gotab); const f = document.getElementById('grantFlow'); if (f) { f.open = true; foldOpen.grantFlow = true; f.scrollIntoView({ block: 'start' }); } return; }
   const el = e.target.closest('[data-action]');
   if (!el) return;
   if (el.classList.contains('modal-overlay') && !e.target.classList.contains('modal-overlay')) return;
@@ -4466,6 +4493,7 @@ document.addEventListener('change', e => {
     state.grantAttr = state.grantAttr || {};
     if (v) state.grantAttr[key] = v; else delete state.grantAttr[key];
     save();
+    renderBudget(); renderData(); renderNow();   // 归属一改，按规划拆的到账、各处的「还没选归属」都要跟着变
     return;
   }
   if (e.target.id === 'importFile') {
