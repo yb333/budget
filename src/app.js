@@ -3090,7 +3090,9 @@ function moneyChartHtml(c, d) {
     const bar = '<div class="mbar-wrap"><div class="mbar">' + seg('a', r.exec, '已执行') + seg('b', frozen, 'PO 冻结') + seg('c', left, '账户还有') + seg('u', un, '未到账') + '</div>' + mks + '</div>';
     // 下面细条：规模。所有预算项同一个比例，实心 = 到账、斜纹 = 未到账——上面的条按各项自己的数定长，比不出谁多谁少
     // （用户 2026-12-10：「这么看确实一眼看不出来预算之间的多与少哈，你可以像个办法，能够把这个也能体现出来，当前这个图挺好了，我理解也不用大改」）
-    const szG = Math.min(granted, maxAll) / maxAll * 100, szU = Math.max(0, Math.min(plan - granted, un, maxAll - granted)) / maxAll * 100;
+    // 最大的那一根画到轨道的 92% 为止，和上面每根条的头尾对齐（用户 2026-12-17：「第三行…变长了」——v1.31 把上面的条统一成 92% 以后，
+    // 最大的那根细条还是按 100% 画，比哪一根上面的条都长出一截）。各项之间照样比长短：所有细条同一个比例
+    const szG0 = Math.min(granted, maxAll) / maxAll * 100, szU0 = Math.max(0, Math.min(plan - granted, un, maxAll - granted)) / maxAll * 100, szG = szG0 * 0.92, szU = szU0 * 0.92;
     const sizeBar = (granted + plan) > 0 ? '<div class="sbar2" title="到账 ' + fmtCny(granted) + '（各项之间比长短）' + (szU > 0.05 ? '，另有未到账 ' + fmtCny(Math.min(plan - granted, un)) : '') + '"><i class="sg" style="width:' + szG.toFixed(2) + '%"></i>' + (szU > 0.05 ? '<i class="su" style="width:' + szU.toFixed(2) + '%"></i>' : '') + '</div>' : '';
     const subPlans = r.plan ? (r.plan.merged ? r.plan.plans : [r.plan]) : [];
     const nameCell = r.unmatched ? '<b>' + esc(r.platName || r.name) + '</b><div class="sub muted">IT 预算项 ' + esc(r.code) + ' · 规划里没有</div>'
@@ -3151,14 +3153,14 @@ function walletHtml(c, d) {
     '<td class="num">' + (x.hasD ? (x.used > 500 ? fmtCny(x.used) : '<span class="muted">—</span>') : '—') + '</td>';
   const subRow = s => '<tr class="sub-total"><td>' + esc(s.pk) + ' 小计</td><td class="sub">' + s.n + ' 个预算项</td><td></td><td class="num">' + fmtCny(s.avail) + '</td><td class="num">' + fmtCny(s.exec) + '</td><td class="num">' + fmtCny(s.itw + s.od) + '</td><td class="num">' + fmtCny(s.frozen) + '</td><td class="num">' + (d ? fmtCny(s.used) : '—') + '</td></tr>';
   let html = '<h3 class="sec-title">钱包（花钱项目 × 预算项）<span class="muted">　下 PO、OD 扣减都落在钱包上；一个预算项在两个花钱项目下都有钱时，是两个钱包</span></h3>' +
-    '<div class="tbl-wrap"><table class="tbl tbl-wallet"><thead><tr><th>花钱项目</th><th>预算项<div class="sub">系统里的名字 · 规划里的名字</div></th><th class="num">到账<div class="sub">往年结转 + 本年度授予 ＋ 去年提前花的 · IT外包 / OD</div></th><th class="num">已执行<div class="sub">IT外包 / OD</div></th><th class="num">现在剩余<div class="sub">IT外包 · OD</div></th><th class="num">在途冻结<div class="sub">验收后返还</div></th><th class="num">已安排到年底<div class="sub">PO · OD · 临时 OD · 1 月 PO</div></th></tr></thead><tbody>';
+    '<div class="tbl-wrap"><table class="tbl tbl-wallet"><thead><tr><th>花钱项目</th><th>预算项<div class="sub">系统里的名字 · 规划里的名字</div></th><th class="num">到账<div class="sub">往年结转 + 本年度授予 · IT外包 / OD' + (c.earlyTotal > 500 ? '<br>＋ 去年提前花的' : '') + '</div></th><th class="num">已执行<div class="sub">IT外包 / OD</div></th><th class="num">现在剩余<div class="sub">IT外包 · OD</div></th><th class="num">在途冻结<div class="sub">验收后返还</div></th><th class="num">已安排到年底<div class="sub">PO · OD · 临时 OD · 1 月 PO</div></th></tr></thead><tbody>';
   subs.forEach(s => {
     html += rows.filter(x => x.pk === s.pk).sort((a, b) => (b.itwR + b.odR) - (a.itwR + a.odR)).map(x =>
       '<tr><td><b>' + esc(x.pk) + '</b></td><td><b>' + esc(x.name) + '</b>' + (x.plan && x.plan !== x.name ? '<div class="sub">规划：' + esc(x.plan) + '</div>' : '') + '<div class="sub muted">' + esc(x.code) + '</div></td>' +
       '<td class="num">' + split(x.itwA, x.odA) + '</td><td class="num">' + split(x.itwE, x.odE) + '</td>' + cell(x) + '</tr>').join('');
     html += subRow(s);
   });
-  return html + '</tbody></table></div><div class="muted" style="margin-top:6px">现在剩余 = 到账 − 已执行 − 平台预测的在途部分（执行表的口径）；「已安排到年底」= 按本页的建议，到年底从这个钱包要花掉的钱（含 1 月 PO），其余就是年底剩下的。去年提前花的（去年用去年的钱下的 1 月 PO）算在到账里；平台把它的剩余记成负数，这里已经抵回 0。</div>';
+  return html + '</tbody></table></div><div class="muted" style="margin-top:6px">现在剩余 = 到账 − 已执行 − 平台预测的在途部分（执行表的口径）；「已安排到年底」= 按本页的建议，到年底从这个钱包要花掉的钱（含 1 月 PO），其余就是年底剩下的。' + (c.earlyTotal > 500 ? '去年提前花的（去年用去年的钱下的 1 月 PO）算在到账里；平台把它的剩余记成负数，这里已经抵回 0。' : '') + '</div>';
 }
 /* ---- 本期结论（首页第一块）：以现在的时间节点回答三件事——有没有执行率风险、有没有钱不够的风险、照着这个月的安排做是不是就没事。
    全部出自已有的推演，不需要额外输入（用户 2026-11-26：信息太多，要先看到综合结论）。结论分三级（用户定）：
