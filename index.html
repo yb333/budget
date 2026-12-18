@@ -681,6 +681,7 @@ async function loadFromHandle(h, silent) {
   state = data; saveSilent(); renderAll();
   if (!silent) notify('已载入 ' + (f.name || 'budget.json') + '（更新于 ' + new Date(f.lastModified).toLocaleString() + '）');
   const b = $('#quickLoadBtn'); if (b) b.style.display = 'none';
+  try { repairAfterLoad(); } catch (e) { }   // 文件里要是带着项目改名后的翻倍状态，在这里并回去
 }
 /* ---- 一份文件是哪一年的数据（用户 2026-12-18：27 年的钱慢慢来了、26 年的还在收尾，「这次下载的平台数据是 27 年的，下次又是 26 年的，会不会引起冲突」）。
    执行表里一个日期都没有，PO 明细也没有年度列。原来执行表按文件日期归年、PO 明细按顶栏选中的年度归年，平时没问题，
@@ -1028,12 +1029,12 @@ const renamedPair = (a, b) => !!a && !!b && a !== b && ((a.startsWith(b) && YEAR
 function projectNamesInState() {
   const s = new Set(Object.keys(state.projPrints || {}));
   (state.execSnaps || []).forEach(x => Object.keys(x.byProject || {}).forEach(p => s.add(p)));
-  Object.values(state.poDataByYear || {}).forEach(d => (d.rows || []).forEach(r => { if (r.proj) s.add(r.proj); }));
+  Object.values(state.poDataByYear || {}).forEach(d => (d.rows || []).forEach(r => { if (r && r.proj) s.add(r.proj); }));
   Object.values((state.grantData || {}).byYear || {}).forEach(g => Object.keys(g).forEach(p => s.add(p)));
   return Array.from(s).filter(Boolean).sort();
 }
 const latestRowsInState = name => { const list = state.execSnaps || []; for (let i = list.length - 1; i >= 0; i--) { const r = (list[i].byProject || {})[name]; if (r) return r; } return null; };
-const poNosByYearInState = name => { const o = {}; Object.entries(state.poDataByYear || {}).forEach(([y, d]) => { const st = new Set((d.rows || []).filter(r => r.proj === name).map(r => r.poNo)); if (st.size) o[y] = st; }); return o; };
+const poNosByYearInState = name => { const o = {}; Object.entries(state.poDataByYear || {}).forEach(([y, d]) => { const st = new Set((d.rows || []).filter(r => r && r.proj === name).map(r => r.poNo)); if (st.size) o[y] = st; }); return o; };
 const jac = (a, b) => { if (!a.size || !b.size) return null; let n = 0; a.forEach(x => { if (b.has(x)) n++; }); return n / (a.size + b.size - n); };
 function sameProjectOk(from, to, rowsOf, poOf) {   // 是不是同一个项目：预算来源的编码、同一年里的 PO 编号能对上大半
   const j1 = jac(new Set(Object.keys(rowsOf(from) || {})), new Set(Object.keys(rowsOf(to) || {})));
@@ -1049,17 +1050,17 @@ function mergeProjectInto(from, to) {
     const bp = sn.byProject || {};
     if (!Object.prototype.hasOwnProperty.call(bp, from)) return;
     const rows = bp[from]; delete bp[from];
-    if (!bp[to]) bp[to] = rows;
+    if (!bp[to] && rows) bp[to] = rows;
     changed = true;
   });
   if (changed) rebuildMergedRows(null);
   Object.values(state.poDataByYear || {}).forEach(d => {   // PO 明细：这一年里已经有 to 的，from 的那份是重复，去掉；否则改姓
-    const rows = d.rows || [], hasTo = rows.some(r => r.proj === to);
-    d.rows = rows.filter(r => { if (r.proj !== from) return true; poChanged = true; if (hasTo) return false; r.proj = to; return true; });
+    const rows = d.rows || [], hasTo = rows.some(r => r && r.proj === to);
+    d.rows = rows.filter(r => { if (!r || r.proj !== from) return true; poChanged = true; if (hasTo) return false; r.proj = to; return true; });
     (d.history || []).forEach(h => {   // 历史留档同理：这一份里已经有 to 的，from 的是翻倍时记下的重复
       if (!h || !Array.isArray(h.rows)) return;
-      const hTo = h.rows.some(r => r.proj === to);
-      h.rows = h.rows.filter(r => { if (r.proj !== from) return true; if (hTo) { poChanged = true; return false; } r.proj = to; return true; });
+      const hTo = h.rows.some(r => r && r.proj === to);
+      h.rows = h.rows.filter(r => { if (!r || r.proj !== from) return true; if (hTo) { poChanged = true; return false; } r.proj = to; return true; });
     });
   });
   const gd = state.grantData || {}, by = gd.byYear || {};
@@ -1070,14 +1071,25 @@ function mergeProjectInto(from, to) {
   const al = state.projAlias || {};
   Object.keys(al).forEach(k => { if (al[k] === from) { al[k] = to; changed = true; } });
   Object.values(state.years || {}).forEach(yp => {
+    if (!yp || typeof yp !== 'object') return;
     Object.keys(yp.odAnchor || {}).forEach(mo => { if (yp.odAnchor[mo] === from) { yp.odAnchor[mo] = to; changed = true; } });
-    (yp.early || []).forEach(r => { if (r.proj === from) { r.proj = to; changed = true; } });
+    (yp.early || []).forEach(r => { if (r && r.proj === from) { r.proj = to; changed = true; } });
   });
   (state.plans || []).forEach(p => {   // 规划的「所属花钱项目」可能是逗号隔开的几个，只换其中同名的那一个
     const seg = String(p.planProject || '').split(/([,，])/);
     if (seg.some(x => x.trim() === from)) { p.planProject = seg.map(x => x.trim() === from ? x.replace(from, to) : x).join(''); changed = true; }
   });
   return changed || poChanged;
+}
+// 两个名字的数据像不像同一个项目的两份：预算来源对得上（八成以上是同一批），而且这些来源的「到账 ＋ 执行」基本一样（九成五以内算一样）。
+// 名字对不上「只差一个年份尾缀」时（比如缩写不一样、多了个空格）靠它认出来；两个不同的项目不会连数都一样
+function nearDupRows(from, to, rowsOf) {
+  const A = rowsOf(from) || {}, B = rowsOf(to) || {}, ka = Object.keys(A), kb = Object.keys(B);
+  if (!ka.length || !kb.length) return false;
+  const common = ka.filter(k => B[k]);
+  if (common.length / (ka.length + kb.length - common.length) < 0.8) return false;
+  const v = r => ((r.itw && r.itw.avail) || 0) + ((r.od && r.od.avail) || 0) + ((r.itw && r.itw.exec) || 0) + ((r.od && r.od.exec) || 0);
+  return common.filter(k => { const a = v(A[k]), b = v(B[k]); return Math.abs(a - b) <= Math.max(500, 0.005 * Math.max(a, b)); }).length / common.length >= 0.8;
 }
 // 要并的几对。liveNames：现在的文件夹名（导入时 = 这一批文件所在的项目文件夹；打开看板时 = 数据集里现在有的文件夹）——两个名字里留它
 function projectRenames(liveNames, rowsOf, poOf) {
@@ -1086,7 +1098,7 @@ function projectRenames(liveNames, rowsOf, poOf) {
   const dupRows = (a, b) => (state.execSnaps || []).some(sn => { const bp = sn.byProject || {}; return bp[a] && bp[b] && JSON.stringify(bp[a]) === JSON.stringify(bp[b]); });
   for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
     const a = all[i], b = all[j];
-    const byName = renamedPair(a, b), byRows = !byName && dupRows(a, b);
+    const byName = renamedPair(a, b), byRows = !byName && (dupRows(a, b) || nearDupRows(a, b, rowsOf));
     if (!byName && !byRows) continue;
     if (out.some(r => [a, b].some(x => x === r.from || x === r.to))) continue;
     const to = live.has(a) && !live.has(b) ? a : live.has(b) && !live.has(a) ? b : a.length <= b.length ? a : b, from = to === a ? b : a;
@@ -1101,8 +1113,17 @@ function repairRenamedProjects() {
   if (!r.merges.length && !r.skipped.length) return [];
   if (r.merges.length) { try { const t = new Date(); localStorage.setItem('budgetDash.autobak', JSON.stringify({ t: todayStr() + ' ' + t.toTimeString().slice(0, 5), data: state })); } catch (e) { } }
   r.merges.forEach(g => mergeProjectInto(g.from, g.to));
-  r.skipped.forEach(g => { state.importNotes = (state.importNotes || []).concat([{ date: todayStr(), text: '「' + g.from + '」和「' + g.to + '」名字只差一个带年份的尾缀，但预算来源、PO 编号对不上，没有合并——它们要是其实是同一个项目，先导出一份备份再告诉我', year: '' }]); });
+  r.skipped.forEach(g => { state.importNotes = (state.importNotes || []).concat([{ date: todayStr(), text: '「' + g.from + '」和「' + g.to + '」名字只差一个带年份的尾缀，但预算来源、PO 编号对不上，没有合并——数据管理 → 数据与文件 → 「花钱项目」里可以手动并', year: '' }]); });
   return r.merges;
+}
+// 整体换了一份存档以后（打开时从 budget.json 读入、点「重新连接」、恢复备份）都要跑一遍——数据里带着翻倍的状态进来，就在这里并回去
+// （用户 2026-12-18：「修完之后，26 年的内容还是翻倍的，没有合并」：原来只在打开页面那条路的最后修，点「重新连接」读进来的那次没人管）
+function repairAfterLoad() {
+  let rg = [];
+  try { rg = repairRenamedProjects(); } catch (e) { }
+  if (!rg.length) return false;
+  save(); notify('项目文件夹改名了，已经并到一起：' + rg.map(x => '「' + x.from + '」→「' + x.to + '」').join('、') + '。重复的那份已去掉，数字恢复了。');
+  return true;
 }
 // 快照的合并视图 = 各花钱项目各自最新数据的合计（某次只导了一个项目，另一个沿用上一次）；旧版合并快照原样保留
 // dates：本次导入涉及的快照日期——只对这些快照出提醒（历史快照重建但不重复提醒）
@@ -2991,6 +3012,7 @@ shortList.forEach(x => { const r = srcRows.find(y => y.code === x.code && y.decN
     odMonthly, odHist, odAvg, odEst, odFuture, poFuture, poEst, forecastEnd, forecastRate,
     grantProg, checks, grantChecks, availTotal, remainTotal, itwFc,
     earlyTotal: sum(codes, x => per[x].early), earlyOf, earlyC,   // 去年提前花的（合计、某个钱包、某个预算项）
+    srcRows, planGrant, baUnits, ungrantedTotal,   // 每个预算项的汇总行、按规划看的到账、催 BA 的单位：年度还没开始（没有推演）时，「每个预算项的钱」「来源健康度」「要申请钱的规划」用它们画
     poExcludedRows, poExclAct, poExclActByCode, poExclWill, poExclFrozen, poExclAgg, poExclWillM,
     odYearEnd: { manual: odYE, formula: hasOdCfg ? odDeduct(12) : odBase * odMult(12) },   // 年终清算：用户测算的总额（0 = 没填）和按人数测算的数
     workdays, yearCost, team: { poGroups, odGroups, poDaily, theoryOd, theoryPo, calibOd, attend, hasPoCfg, hasOdCfg, plan, odCostAt, hcAt,
@@ -3589,22 +3611,28 @@ function renderOps(c, d, m, ag) {
 // 执行按 IT 预算项看（钱从 IT 预算项出，年底考核也看它）；到账按规划看——一对一的在行内写，多对一的每条规划一行
 // 一对一时主名用年初规划里的名字（熟悉），并标出系统里对应哪一项；多对一时主名用系统名
 let healthOpen = false;
+// 「每个预算项的钱」「来源健康度」要的东西：每个预算项的汇总行、按规划的到账。有推演时用推演里的；
+// 年度还没开始（还没有推演）但平台上已经有数据时，用 calc 里现成的——这时只看到账，不写预计年底
+// （用户 2026-12-18：「27 年的预算来源这里，没有进度条呢，只有钱包那个表格，没有每个预算项的钱，来源健康度这些内容」：27 年的钱慢慢到账了，正是要看每一项到了多少）
+const srcView = (c, d) => d ? { rows: d.rows, planGrant: d.planGrant, pre: false } : ((c.snap && c.srcRows && c.srcRows.length) ? { rows: c.srcRows, planGrant: c.planGrant, pre: true } : null);
 function healthRows(c, d) {
-  const items = d.rows.map(r => {
+  const v = srcView(c, d);
+  const items = (v ? v.rows : []).map(r => {
     let g, tag;   // g：0 红　1 黄　2 绿　3 灰
     if (r.unmatched) { g = 1; tag = ['t-amber', '规划里没有']; }
     else if (!r.assessed) { g = 3; tag = ['t-gray', r.notGranted ? '还没到账 · 不考核' : '不考核']; }
+    else if (v.pre) { if (r.un > r.tol) { g = 1; tag = ['t-amber', '还没到账']; } else { g = 2; tag = ['t-green', '✓ 钱到了']; } }   // 年度还没开始：只看到账
     else if (r.hit) { g = 2; tag = ['t-green', '✓ 达标']; }
     else if (r.short - r.odAble <= r.tol) { g = 1; tag = ['t-amber', '差一点 · 钱还在']; }
     else { g = 0; tag = ['t-red', '到不了目标']; }
     return { r, g, tag };
   });
-  return items.sort((a, b) => a.g - b.g || (b.r.short || 0) - (a.r.short || 0));
+  return items.sort((a, b) => a.g - b.g || (v && v.pre ? (b.r.un || 0) - (a.r.un || 0) : (b.r.short || 0) - (a.r.short || 0)));
 }
 // 一个 IT 预算项两根细条，条的总长 = 规划金额。
 // 上面看执行：已执行 → 在途将执行 → 已安排到年底（PO + OD）；到目标线之间还差的部分画成斜纹，绿线是目标
 // 下面看到账：已到账（其中冻结待返还画成灰点）；没到账的部分是浅色斜线
-function srcBar(r, c) {
+function srcBar(r, c, pre) {   // pre：年度还没开始——不画「还差」（还没开始花，不是差）
   if (!r.planCny) return '<span class="muted">—</span>';
   const s = c.per[r.code], granted = s ? s.avail : 0, pc = r.planCny;
   const sc = barScale(1, r.rate || 0, granted / pc);
@@ -3616,7 +3644,7 @@ function srcBar(r, c) {
       '<div class="l a" style="width:' + w(r.exec / pc) + '" title="已执行 ' + fmtCny(r.exec) + '"></div>' +
       '<div class="l b" style="left:' + pos(r.exec / pc) + ';width:' + w(inflight / pc) + '" title="在途将执行 ' + fmtCny(inflight) + '"></div>' +
       '<div class="l c" style="left:' + pos((r.exec + inflight) / pc) + ';width:' + w((r.po + r.odExec) / pc) + '" title="已安排到年底（PO ' + fmtCny(r.po) + ' + OD ' + fmtCny(r.odExec) + '）"></div>' +
-      (r.assessed && !r.hit ? '<div class="l d" style="left:' + pos(r.endExec / pc) + ';width:' + w(Math.min(r.short, r.target * pc - r.endExec) / pc) + '" title="还差 ' + fmtCny(r.short) + '（到目标线）"></div>' : '') +
+      (!pre && r.assessed && !r.hit ? '<div class="l d" style="left:' + pos(r.endExec / pc) + ';width:' + w(Math.min(r.short, r.target * pc - r.endExec) / pc) + '" title="还差 ' + fmtCny(r.short) + '（到目标线）"></div>' : '') +
       (r.assessed ? '<div class="mk" style="left:' + pos(r.target) + '" title="目标 ' + fmtPct(r.target) + '"></div>' : '') +
     '</div>' +
     '<div class="sb gr">' +
@@ -3627,8 +3655,9 @@ function srcBar(r, c) {
 }
 function srcHealthHtml(c, d, opts) {
   opts = opts || {};
-  if (!d) return '<div class="empty">' + (c.curM > 12 ? '本年度已结束。' : '导入执行表后，这里按 IT 预算项列出目标、预计年底和还差多少。') + '</div>';
-  const items = healthRows(c, d);
+  const v = srcView(c, d);
+  if (!v) return '<div class="empty">' + (c.curM > 12 ? '本年度已结束。' : '导入执行表后，这里按 IT 预算项列出目标、预计年底和还差多少。') + '</div>';
+  const items = healthRows(c, d), PG = v.planGrant, pre = v.pre;
   const inherit = code => !!(code && c.per[code] && c.per[code].targetInherit);
   const cnt = g => items.filter(x => x.g === g).length;
   const full = !!opts.full, open = full || healthOpen;
@@ -3651,6 +3680,8 @@ function srcHealthHtml(c, d, opts) {
     let main;
     if (!r.assessed) main = '<span class="muted">' + (r.unmatched ? '新增一条规划挂上以后才有目标' : '不考核') + '</span>';
     else if (r.notGranted) main = '<b>' + fmtPct(r.target) + '</b> → <span class="muted">平台上还没出现</span>' + (r.un > r.tol ? '<div class="sub bad">规划了 ' + fmtCny(r.un) + ' 还没到账——催 BA</div>' : '');
+    else if (pre) main = '<b>' + fmtPct(r.target) + (inherit(r.code) ? '<span class="muted">·默认</span>' : '') + '</b> → <span class="muted">年度还没开始，不做预计</span>' +
+      '<div class="sub">' + (r.un > r.tol ? '已到账 ' + fmtCny(s ? s.avail : 0) + ' · <span class="bad">还没到账 ' + fmtCny(r.un) + '</span>' : '<span style="color:var(--green)">✓ 规划的钱都到了</span>（' + fmtCny(s ? s.avail : 0) + '）') + (r.exec > 500 ? '　已执行 ' + fmtCny(r.exec) : '') + '</div>';
     else {
       const how = r.hit ? (r.rate > r.target + 0.02 ? '<div class="sub">✓ 达标，超出目标 ' + fmtPct(r.rate - r.target) + '</div>' : '<div class="sub" style="color:var(--green)">✓ 达标</div>')
         : (r.short - r.odAble <= r.tol ? '<div class="sub warn">差的钱都在这个 IT 预算项里，12 月的 PO 下了之后只能靠 OD 花——再挂 OD 就能补平</div>'
@@ -3667,45 +3698,48 @@ function srcHealthHtml(c, d, opts) {
     // 首页（窄表）只在还有钱没到账时写一行到账情况
     let grantLine = '';
     if (!full && c.snap && subPlans.length && r.un > r.tol) {
-      const gs = subPlans.map(p => d.planGrant[p.id]).filter(Boolean), noSplit = gs.some(g => !g.split);
+      const gs = subPlans.map(p => PG[p.id]).filter(Boolean), noSplit = gs.some(g => !g.split);
       grantLine = subPlans.length > 1
-        ? '<div class="sub bad">规划：' + subPlans.map(p => { const g = d.planGrant[p.id]; return esc(p.name) + (g && g.split ? '（未到账 ' + fmtCny(g.un) + '）' : ''); }).join('、') + (noSplit ? '　合计未到账 <b>' + fmtCny(r.un) + '</b>' : '') + '</div>'
+        ? '<div class="sub bad">规划：' + subPlans.map(p => { const g = PG[p.id]; return esc(p.name) + (g && g.split ? '（未到账 ' + fmtCny(g.un) + '）' : ''); }).join('、') + (noSplit ? '　合计未到账 <b>' + fmtCny(r.un) + '</b>' : '') + '</div>'
         : (gs.length && gs[0].split ? '<div class="sub bad">规划 ' + fmtCny(gs[0].plan) + ' · 到账 ' + fmtCny(gs[0].got) + ' · 未到账 <b>' + fmtCny(gs[0].un) + '</b></div>' : '');
     }
     // 完整版（预算来源页）只讲执行率：目标 → 预计年底（细条放在文字下面）。到账 / PO 冻结 / 账户还有在 moneyChartHtml() 里（图 ＋ 右边备注），不在这里重复
     const body = full
-      ? '<td class="main">' + main + (r.planCny && !r.notGranted ? '<div style="margin-top:6px">' + srcBar(r, c) + '</div>' : '') + '</td>'
+      ? '<td class="main">' + main + (r.planCny && !r.notGranted ? '<div style="margin-top:6px">' + srcBar(r, c, pre) + '</div>' : '') + '</td>'
       : '<td class="main">' + main + '</td>' +
-        '<td class="bar-cell">' + (r.notGranted ? '<span class="muted">平台上还没有这一项</span>' : srcBar(r, c)) + '</td>' +
+        '<td class="bar-cell">' + (r.notGranted ? '<span class="muted">平台上还没有这一项</span>' : srcBar(r, c, pre)) + '</td>' +
         '<td class="num">' + fmtCny(r.funds) + (r.wallets.length ? '<div class="sub">' + (wallets || '—') + '</div>' : '') + '</td>';
     return '<tr class="g' + x.g + (x.g >= 2 && !open ? ' ok' : '') + '">' +
       '<td><span class="tag ' + x.tag[0] + '">' + x.tag[1] + '</span></td>' +
       '<td class="src">' + nameCell + grantLine + '</td>' + body + '</tr>';
   };
   const head = full
-    ? '<thead><tr><th>状态</th><th>IT 预算项<div class="sub">一对一：规划里的名字 · 系统里对应哪一项<br>多对一：系统名</div></th><th>目标 → 预计年底<div class="sub">算法的最终目标：预计年底 ≥ 目标　细条：上执行、下到账</div></th></tr></thead>'
-    : '<thead><tr><th>状态</th><th>IT 预算项<div class="sub">一对一：规划里的名字 · 系统里对应哪一项　多对一：系统名</div></th><th>目标 → 预计年底<div class="sub">算法的最终目标：预计年底 ≥ 目标</div></th><th class="bar-cell">执行和到账<div class="sub">上：执行　下：到账</div></th><th class="num">可支配<div class="sub">按钱包</div></th></tr></thead>';
+    ? '<thead><tr><th>状态</th><th>IT 预算项<div class="sub">一对一：规划里的名字 · 系统里对应哪一项<br>多对一：系统名</div></th><th>' + (pre ? '目标 → 到账' : '目标 → 预计年底') + '<div class="sub">' + (pre ? '年度还没开始，不做预计' : '算法的最终目标：预计年底 ≥ 目标') + '　细条：上执行、下到账</div></th></tr></thead>'
+    : '<thead><tr><th>状态</th><th>IT 预算项<div class="sub">一对一：规划里的名字 · 系统里对应哪一项　多对一：系统名</div></th><th>' + (pre ? '目标 → 到账' : '目标 → 预计年底') + '<div class="sub">' + (pre ? '年度还没开始，不做预计' : '算法的最终目标：预计年底 ≥ 目标') + '</div></th><th class="bar-cell">执行和到账<div class="sub">上：执行　下：到账</div></th><th class="num">可支配<div class="sub">按钱包</div></th></tr></thead>';
   const colN = full ? 3 : 5;
   const okN = cnt(2) + cnt(3), badN = items.length - okN, hitN = cnt(2), unN = items.filter(x => x.r.unmatched).length;
-  const foldRow = (okN > 0 && !full) ? '<tr class="fold-row" data-action="health:toggle"><td colspan="' + colN + '">' + (open ? '▾' : '▸') + ' 其余 ' + okN + ' 个不用管：达标 ' + hitN + ' 个 · 不考核 ' + cnt(3) + ' 个</td></tr>' : '';
+  const foldRow = (okN > 0 && !full) ? '<tr class="fold-row" data-action="health:toggle"><td colspan="' + colN + '">' + (open ? '▾' : '▸') + ' 其余 ' + okN + ' 个不用管：' + (pre ? '钱到了 ' : '达标 ') + hitN + ' 个 · 不考核 ' + cnt(3) + ' 个</td></tr>' : '';
   return '<div class="tbl-wrap"><table class="tbl tbl-health' + (open ? ' open' : '') + (full ? ' full' : '') + '">' + head + '<tbody>' +
     items.filter(x => x.g < 2).map(rowHtml).join('') + foldRow + items.filter(x => x.g >= 2).map(rowHtml).join('') + '</tbody></table></div>' +
-    (badN ? '' : '<div class="muted" style="margin-top:6px">✓ 考核来源都能达标</div>') +
-    '<div class="bar-legend">' +
+    (badN ? '' : '<div class="muted" style="margin-top:6px">' + (pre ? '✓ 规划的钱都到了' : '✓ 考核来源都能达标') + '</div>') +
+    (pre
+      ? '<div class="bar-legend"><span><i class="lg-e"></i>已到账</span><span><i class="lg-f"></i>冻结待返还</span><span><i class="lg-u"></i>还没到账</span><span class="sep">｜</span><span><i class="lg-a"></i>已执行</span><span><i class="lg-b"></i>在途将执行</span></div>' +
+        '<div class="muted" style="margin-top:4px"><span class="tag t-amber">还没到账</span> 规划了、钱还没到齐　<span class="tag t-green">✓ 钱到了</span> 规划的钱都到了　<span class="tag t-amber">规划里没有</span> 平台有、规划里没对上——新增一条规划挂上，或剔除</div>'
+      : '<div class="bar-legend">' +
     '<span><i class="lg-a"></i>已执行</span><span><i class="lg-b"></i>在途将执行</span><span><i class="lg-c"></i>已安排到年底（PO + OD）</span><span><i class="lg-d"></i>还差</span><span><i class="lg-mk"></i>目标线</span>' +
     '<span class="sep">｜</span><span><i class="lg-e"></i>已到账</span><span><i class="lg-f"></i>冻结待返还</span><span><i class="lg-u"></i>还没到账</span></div>' +
     '<div class="muted" style="margin-top:4px">' +
     '<span class="tag t-red">到不了目标</span> 按配置里的安排到年底差这么多；差的钱属于哪种写在行里（还没到账 / 还在这个 IT 预算项里 / 钱都到了也不够）　' +
     '<span class="tag t-amber">差一点 · 钱还在</span> 差的钱都在这个 IT 预算项里，再挂 OD 就能补平（12 月的 PO 下了之后，这笔钱只有 OD 这一条路）　' +
     '<span class="tag t-amber">规划里没有</span> 平台有、规划里没对上——新增一条规划挂上，或剔除　' +
-    '<span class="tag t-gray">还没到账</span> 规划了、平台上还没出现</div>';
+    '<span class="tag t-gray">还没到账</span> 规划了、平台上还没出现</div>');
 }
 // 预算来源页「每个预算项的钱」：左边一根堆叠条（已执行 → PO 冻结 → 账户还有 → 未到账），右边一栏备注。
 // 用户 2026-12-10：「我们能够看到每个预算项，现在账户还有多少钱，po冻结多少钱，到账了多少钱，这个明细」「我觉得还是有个图会比较好呢，能不能在图上表示，然后右边列一个备注的说明呢」
 // 条的总长按这个预算项自己的数定（规划、到账、三段之和里最大的再留一点边），各项之间不比长短；竖线是到账和规划。
 // PO 冻结有时比平台从余额里扣掉的「在途预测」多一点，这时条会比到账线长出一小截——多出的钱冻在 PO 里，平台仍算在余额里
 function moneyChartHtml(c, d) {
-  if (!d || !c.snap) return '';
+  if (!c.snap) return '';   // 年度还没开始（没有推演）时也画：到账多少、还差多少是现成的数
   const items = healthRows(c, d);
   if (!items.length) return '';
   const maxAll = Math.max(1, ...items.map(x => { const r0 = x.r, s0 = r0.code && c.per[r0.code]; return Math.max(s0 ? s0.avail : 0, r0.planCny || 0); }));   // 所有预算项里最大的（到账、规划里取大）：下面细条按它定长
@@ -3751,7 +3785,7 @@ function moneyChartHtml(c, d) {
     const row = '<tr class="g' + x.g + '"><td class="src">' + nameCell + '</td><td class="bar-cell">' + bar + sizeBar + '</td><td class="notes"><div class="mn">' + l1 + '</div><div class="mn">' + l2 + '</div><div class="mn">' + l3 + '</div></td></tr>';
     // 多对一：每条规划一行看到账（执行不拆——钱从这个 IT 预算项出）
     const subs = (r.plan && r.plan.merged) ? r.plan.plans.map((p, pi) => {
-      const g = d.planGrant[p.id], noAttr = (g && g.noAttr > 500 && pi === 0) ? g.noAttr : 0;   // 没选归属的授予是整个 IT 预算项的，只在第一条规划下写一次
+      const g = (d || c).planGrant[p.id], noAttr = (g && g.noAttr > 500 && pi === 0) ? g.noAttr : 0;   // 没选归属的授予是整个 IT 预算项的，只在第一条规划下写一次
       return '<tr class="sub-plan g' + x.g + '"><td class="src">└ ' + planLink(p.id, p.name) + '</td><td></td><td class="notes"><div class="mn">' +
         (g ? '<span class="muted">规划 ' + cy(g.plan) + ' · 目标 ' + (p.target != null ? fmtPct(p.target) : '默认') + '</span>　' + (g.split ? '到账 ' + cy(g.got) + (g.un > g.tol ? '　<span class="bad nw">未到账 ' + cy(g.un) + '</span>' : '　<span class="c-green nw">✓ 都到了</span>') : '<span class="muted">按规划拆不开</span>') + (noAttr ? '　<span class="warn nw">有 ' + cy(noAttr) + ' 的授予还没选归属</span>' : '') : '—') +
         '</div></td></tr>';
@@ -3768,7 +3802,7 @@ function moneyChartHtml(c, d) {
 // 钱包 = 花钱项目 × 预算项（下 PO、OD 扣减都落在钱包上）。执行表的余额按花钱项目各有一份；在途冻结按钱包记
 function walletHtml(c, d) {
   if (!c.snap || !c.hasProj) return '';
-  const decName = code => { const r = d && d.rows.find(x => x.code === code); return (r && r.decName) || (c.per[code] ? c.per[code].name : code); };
+  const decName = code => { const r = (d ? d.rows : (c.srcRows || [])).find(x => x.code === code); return (r && r.decName) || (c.per[code] ? c.per[code].name : code); };
   const rows = [], subs = [];
   c.projects.forEach(pk => {
     let src = null;
@@ -3780,7 +3814,7 @@ function walletHtml(c, d) {
       const bp = (c.per[code] || {}).byProj[pk] || {};   // 到账、剩余用 calc 里的：加了「去年提前花的」，平台因为它是负数的剩余已经抵回 0
       const itwA = bp.itwAvail != null ? bp.itwAvail : (o.itw.avail || 0), odA = o.od.avail || 0, itwE = o.itw.exec || 0, odE = o.od.exec || 0, itwR = bp.itwRemain != null ? bp.itwRemain : (o.itw.remain || 0), odR = o.od.remain || 0;
       if (!(itwA + odA > 0.5 || itwR + odR > 0.5)) return;   // 这个项目下没有这一项的钱
-      const r = d ? d.rows.find(x => x.code === code) : null, w = c.wallets[code + '|' + pk];
+      const r = (d ? d.rows : (c.srcRows || [])).find(x => x.code === code) || null, w = c.wallets[code + '|' + pk];
       const used = r ? (r.usedItw[pk] || 0) + (r.usedOd[pk] || 0) : 0;
       rows.push({ pk, code, name: decName(code), plan: r ? r.name : '', itwA, odA, itwE, odE, itwR, odR, frozen: w ? w.frozen : 0, refund: w ? w.refund : 0, used, hasD: !!r });
       sub.n++; sub.avail += itwA + odA; sub.exec += itwE + odE; sub.itw += itwR; sub.od += odR; sub.frozen += w ? w.frozen : 0; sub.refund += w ? w.refund : 0; sub.used += used;
@@ -3815,19 +3849,31 @@ function applyListHtml(c, m) {
   const live = c.plansY.filter(p => !p.dead && wusdOf(p) > 0), dead = c.plansY.length - live.length;
   if (!live.length) return '';
   const cny = p => wusdOf(p) * 10000 * m.fxRate, tot = sum(live, cny), noCode = live.filter(p => !p.code).length;
-  const seen = {};   // 去年提前花的按预算项记：多条规划挂同一个预算项时只算一次（算在第一条上）
-  const earlyOf = p => { if (!p.code || seen[p.code]) return 0; seen[p.code] = 1; return c.earlyC(p.code); };
-  const er = live.map(p => earlyOf(p)), need = live.map((p, i) => Math.max(0, cny(p) - er[i])), totNeed = sum(need, x => x), totEarly = tot - totNeed;
+  const hasData = !!(c.snap && c.planGrant);   // 平台上已经有数据（年度还没开始、还没有推演）：到账多少按实际的算
+  const seen = {};   // 同一个预算项只算一次：去年提前花的按预算项记；几条规划共用一个预算项、授予流水拆不开的，到账合在一起记在第一条上
+  const mates = p => p.code ? live.filter(q => q.code === p.code) : [];
+  const gi = live.map(p => {   // got：这条规划已经到账多少；skip：和别的规划共用预算项、拆不开，合在第一条里（不单独计）
+    if (!hasData) { if (!p.code || seen[p.code]) return { got: 0, skip: false }; seen[p.code] = 1; return { got: c.earlyC(p.code), skip: false }; }
+    const g = c.planGrant[p.id]; if (!g) return { got: 0, skip: false };
+    if (!g.split && mates(p).length > 1) { if (seen[p.code]) return { got: 0, skip: true }; seen[p.code] = 1; return { got: Math.min((c.per[p.code] || {}).avail || 0, sum(mates(p), cny)), skip: false }; }
+    return { got: g.got, skip: false };
+  });
+  const need = live.map((p, i) => gi[i].skip ? 0 : Math.max(0, cny(p) - gi[i].got)), totNeed = sum(need, x => x), totGot = sum(gi.filter(g => !g.skip), g => g.got), fullN = gi.filter((g, i) => !g.skip && need[i] <= 500).length;
   const tg = p => p.target != null ? (p.target === 0 ? '<span class="muted">不考核</span>' : fmtPct(p.target)) : '<span class="muted">默认 ' + fmtPct(m.execRateTarget) + '</span>';
-  return '<div class="card" id="applyCard" style="border-left:4px solid var(--red)">' +
-    '<div class="card-title">要申请钱的规划<span class="card-sub">平台上还没有 ' + c.Y + ' 年的数据 · 还没到账的钱先去申请；到账并导入后，这里换成总览</span></div>' +
-    '<div class="ins-sub"><b>' + live.length + '</b> 条规划，共 <b>' + fmtCny(tot) + '</b>' + (totEarly > 500 ? '；其中去年提前花了 <b>' + fmtCny(totEarly) + '</b>（已经算到账、算执行），实际还要申请 <b>' + fmtCny(totNeed) + '</b>' : '，都还没到账') +
+  const onPlat = p => !!(hasData && p.code && c.per[p.code]);
+  return '<div class="card" id="applyCard" style="border-left:4px solid ' + (hasData && totNeed <= 500 ? 'var(--green)' : 'var(--red)') + '">' +
+    '<div class="card-title">要申请钱的规划<span class="card-sub">' + (hasData ? c.Y + ' 年度还没开始 · 到账了多少、还要申请多少；年度开始后，这里换成总览' : '平台上还没有 ' + c.Y + ' 年的数据 · 还没到账的钱先去申请；到账并导入后，这里换成总览') + '</span></div>' +
+    '<div class="ins-sub"><b>' + live.length + '</b> 条规划，共 <b>' + fmtCny(tot) + '</b>' +
+      (hasData
+        ? '；已到账 <b>' + fmtCny(totGot) + '</b>' + (fullN ? '，<span style="color:var(--green)">' + fullN + ' 条的钱到了</span>' : '') + '，还要申请 <b>' + fmtCny(totNeed) + '</b>' + (c.earlyTotal > 500 ? '（已到账里含去年提前花的 ' + fmtCny(c.earlyTotal) + '）' : '')
+        : (totNeed < tot - 500 ? '；其中去年提前花了 <b>' + fmtCny(tot - totNeed) + '</b>（已经算到账、算执行），实际还要申请 <b>' + fmtCny(totNeed) + '</b>' : '，都还没到账')) +
       (noCode ? '；其中 <span class="warn">' + noCode + ' 条还没挂 IT 预算项</span>——平台上出现以后，到年初规划表里挂上，到账才认得出来' : '') + (dead ? '；另有 ' + dead + ' 条已标失效，不算' : '') + '</div>' +
     '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>规划</th><th class="num">金额</th><th class="num">目标</th><th>IT 预算项</th><th>要申请</th></tr></thead><tbody>' +
     live.map((p, i) => '<tr><td><a class="lnk" data-action="goto:anchor" data-target="plan-' + esc(p.id) + '" title="点到年初规划表里改（名称、金额、目标、挂在哪个 IT 预算项）">' + esc(p.name) + '</a>' + (p.planProject ? '<div class="sub muted">' + esc(p.planProject) + '</div>' : '') + '</td>' +
       '<td class="num">' + fmtCny(cny(p)) + '<div class="sub">' + fmtWusd(wusdOf(p)) + ' 万美金</div></td><td class="num">' + tg(p) + '</td>' +
-      '<td>' + (p.code ? '已挂 <b>' + esc(p.code) + '</b><div class="sub muted">平台上还没出现</div>' : '<span class="warn">还没挂</span>') + '</td>' +
-      '<td class="num"><b>' + fmtCny(need[i]) + '</b>' + (er[i] > 500 ? '<div class="sub">规划 ' + fmtCny(cny(p)) + ' − 去年提前花的 ' + fmtCny(er[i]) + '</div>' : '') + '</td></tr>').join('') +
+      '<td>' + (p.code ? '已挂 <b>' + esc(p.code) + '</b><div class="sub muted">' + (onPlat(p) ? '平台上已出现 · 到账 ' + fmtCny(c.per[p.code].avail) : '平台上还没出现') + '</div>' : '<span class="warn">还没挂</span>') + '</td>' +
+      '<td class="num">' + (gi[i].skip ? '<span class="muted">和「' + esc(mates(p)[0].name) + '」共用预算项，合在那一行</span>' : '<b>' + fmtCny(need[i]) + '</b>' +
+        (hasData && gi[i].got > 500 ? '<div class="sub">规划 ' + fmtCny(cny(p)) + ' − 已到账 ' + fmtCny(gi[i].got) + '</div>' : (!hasData && gi[i].got > 500 ? '<div class="sub">规划 ' + fmtCny(cny(p)) + ' − 去年提前花的 ' + fmtCny(gi[i].got) + '</div>' : ''))) + '</td></tr>').join('') +
     '<tr class="sub-total"><td>合计</td><td class="num">' + fmtCny(tot) + '</td><td></td><td></td><td class="num">' + fmtCny(totNeed) + '</td></tr></tbody></table></div></div>';
 }
 function buildVerdict(c, d) {
@@ -4042,7 +4088,7 @@ function renderNow() {
 
   /* ---- 新年测算：本年度有规划、还没有平台数据时，按规划、各来源目标和现在的团队估一遍 ----
      结论先行（团队够不够人、能留多少给后年 1 月），逐月消耗折叠；预算几月到账算不准，不画资金曲线，等有了实际到账再看 */
-  if (c.plansY.length && !c.snap) {
+  if (c.plansY.length && !d) {   // 还没有推演：平台上还没有数据，或者年度还没开始（这时「要申请钱的规划」按实际到账算）
     const fx = m.fxRate, TP = c.yearCost || { po: [], od: [] };
     const tgt = p => (p.target != null ? p.target : m.execRateTarget);
     const live = c.plansY.filter(p => !p.dead && wusdOf(p) > 0);
@@ -4077,7 +4123,7 @@ function renderNow() {
       : '结论：按现在的团队全年要花 ' + fmtCny(F) + '，超过按目标的额度 <b style="color:var(--red)">' + fmtCny(-G) + '</b>' + (F > A ? '，已经超过规划合计 ' + fmtCny(A) : '') + '——' + cutTxt(-G, perPo, hcPo, perOd, hcOd) + '；或者调低目标（每降 1 个百分点约 ' + fmtCny(assessedCny / 100) + '）。';
     let cum = 0;
     const ny = $('#newYearBox');
-    if (ny) ny.innerHTML = applyListHtml(c, m) + '<div class="card" style="border-left:4px solid var(--blue);margin-top:16px"><div class="card-title">新年测算<span class="card-sub">' + Y + ' 年度还没有平台数据 · 按规划、各来源目标和现在的团队（含变动计划）估算</span></div>' +
+    if (ny) ny.innerHTML = applyListHtml(c, m) + '<div class="card" style="border-left:4px solid var(--blue);margin-top:16px"><div class="card-title">新年测算<span class="card-sub">' + Y + (c.snap ? ' 年度还没开始' : ' 年度还没有平台数据') + ' · 按规划、各来源目标和现在的团队（含变动计划）估算</span></div>' +
       '<div class="kpi-grid" style="margin-top:6px">' +
       tileK('规划合计', fmtCny(A), '按各来源目标要花掉 <b>' + fmtCny(B) + '</b>；达标后最多能留 <b>' + fmtCny(C) + '</b> 给后年 1 月') +
       tileK('PO 团队', hcPo + ' 人', team.length ? '全年 <b>' + fmtCny(D) + '</b>' + (perPo ? '，人均 ' + fmtCny(perPo) + '/年' : '') : '还没有团队配置') +
@@ -4114,8 +4160,8 @@ function renderNow() {
     cards.push(odCard, det('moneyCard', moneySum, moneyBody, ye));   // 下 PO 和 OD 调整是用户每次要做的两件事，挨着放（v1.21）；「钱怎么排」是往后的分析，排后面
   } else if (otherCard) cards.push(otherCard);
   /* F 执行率明细：来源健康度（有问题的在前）＋ 分来源推演表 */
-  const hr = d ? healthRows(c, d) : [], nRed = hr.filter(x => x.g === 0).length, nAmb = hr.filter(x => x.g === 1).length;
-  cards.push(det('srcHealth', '执行率明细：' + (d && d.assessed ? '<b>' + d.hit + '/' + d.assessed + '</b> 个预算项年底能达标' + (nRed ? '，<span style="color:var(--red)">' + nRed + ' 个到不了目标</span>' : '') + (nAmb ? '，' + nAmb + ' 个要注意' : '') : '按 IT 预算项看目标 → 预计年底'),
+  const hr = srcView(c, d) ? healthRows(c, d) : [], nRed = hr.filter(x => x.g === 0).length, nAmb = hr.filter(x => x.g === 1).length;
+  cards.push(det('srcHealth', (d || !c.snap ? '执行率明细：' : '到账明细：') + (d && d.assessed ? '<b>' + d.hit + '/' + d.assessed + '</b> 个预算项年底能达标' + (nRed ? '，<span style="color:var(--red)">' + nRed + ' 个到不了目标</span>' : '') + (nAmb ? '，' + nAmb + ' 个要注意' : '') : (c.snap ? (nAmb ? '<b>' + nAmb + '</b> 项还没到账' : '规划的钱都到了 ✓') : '按 IT 预算项看目标 → 预计年底')),
     srcHealthHtml(c, d, {}) + (parts ? parts.sim : ''), false));
   const ckHtml = (!c.snap || !c.po) ? '<div class="empty">导入 PO 明细 + 执行表后自动交叉校验。</div>' :
     '<table class="cons-table"><tr><td>PO 明细已执行合计（≤' + (c.po.asOf - 1) + ' 月）</td><td>vs 执行表 IT外包 1-上月执行</td></tr><tr><td>授予流水（外包人力 + 人力外包(OD)）</td><td>vs 执行表可用预算（IT外包 + OD）</td></tr></table>' +
@@ -4312,11 +4358,13 @@ function renderBudget() {
   const wrap = $('#budgetTableWrap');
   if (!c.snap && !c.plansY.length) { wrap.innerHTML = '<div class="empty">先录入规划、导入执行表。</div>'; return; }
   const tgtAll = c.weightedTarget != null ? c.weightedTarget : yearParams(c.Y).execRateTarget;
-  const items = d ? healthRows(c, d) : [];
+  const v = srcView(c, d), items = v ? healthRows(c, d) : [];
   const n = g => items.filter(x => x.g === g).length;
+  // 下面这个局部变量也叫 sum（汇总那一行）：在这个函数里用不了全局的 sum()，要合计就用 reduce
   const sum = items.length
-    ? '共 ' + items.length + ' 个预算来源：' + [n(0) ? '<span class="tag t-red">要处理 ' + n(0) + '</span>' : '', n(1) ? '<span class="tag t-amber">要留意 ' + n(1) + '</span>' : '', '<span class="tag t-green">达标 ' + n(2) + '</span>', '<span class="tag t-gray">不考核 ' + n(3) + '</span>'].filter(Boolean).join(' ') +
-      '<br><span class="muted">总体执行率</span> <b>' + fmtPct(c.execRate) + '</b> → 预计年底 <b>' + fmtPct(c.forecastRate) + '</b>（加权目标 ' + fmtPct(tgtAll) + '）　｜　规划 ' + fmtCny(c.planCnyTotal) + ' · 已到账 ' + fmtCny(c.availTotal) + (c.earlyTotal > 500 ? '（含去年提前花的 ' + fmtCny(c.earlyTotal) + '）' : '') + ' · 已执行 ' + fmtCny(c.execTotal) + '（IT外包 ' + fmtCny(c.itwExec) + ' · OD ' + fmtCny(c.odExec) + '）· PO 冻结 ' + fmtCny(c.poFrozen) + (c.poExclFrozen > 0.5 ? '（剔除的另冻着 ' + fmtCny(c.poExclFrozen) + '）' : '') + ' · 账户还有 ' + fmtCny(c.remainTotal)
+    ? (v.pre ? '共 ' + items.length + ' 个预算来源：' + [n(1) ? '<span class="tag t-amber">还没到账 ' + n(1) + '</span>' : '', '<span class="tag t-green">钱到了 ' + n(2) + '</span>', '<span class="tag t-gray">不考核 ' + n(3) + '</span>'].filter(Boolean).join(' ')
+      : '共 ' + items.length + ' 个预算来源：' + [n(0) ? '<span class="tag t-red">要处理 ' + n(0) + '</span>' : '', n(1) ? '<span class="tag t-amber">要留意 ' + n(1) + '</span>' : '', '<span class="tag t-green">达标 ' + n(2) + '</span>', '<span class="tag t-gray">不考核 ' + n(3) + '</span>'].filter(Boolean).join(' ')) +
+      '<br><span class="muted">总体执行率</span> <b>' + fmtPct(c.execRate) + '</b>' + (v.pre ? '　<span class="muted">年度还没开始，不做预计</span>' : ' → 预计年底 <b>' + fmtPct(c.forecastRate) + '</b>（加权目标 ' + fmtPct(tgtAll) + '）') + '　｜　规划 ' + fmtCny(c.planCnyTotal) + ' · 已到账 ' + fmtCny(c.availTotal) + (c.earlyTotal > 500 ? '（含去年提前花的 ' + fmtCny(c.earlyTotal) + '）' : '') + (v.pre ? ' · 未到账 ' + fmtCny(c.baUnits.reduce((a, u) => a + u.un, 0)) : '') + ' · 已执行 ' + fmtCny(c.execTotal) + '（IT外包 ' + fmtCny(c.itwExec) + ' · OD ' + fmtCny(c.odExec) + '）· PO 冻结 ' + fmtCny(c.poFrozen) + (c.poExclFrozen > 0.5 ? '（剔除的另冻着 ' + fmtCny(c.poExclFrozen) + '）' : '') + ' · 账户还有 ' + fmtCny(c.remainTotal)
     : '';
   const plansOnly = (!c.snap && c.plansY.length)
     ? '<h3 class="sec-title">年初规划<span class="muted">　平台上还没有数据：<b>' + c.plansY.filter(p => !p.dead && wusdOf(p) > 0).length + '</b> 条规划共 <b>' + fmtCny(c.plansY.filter(p => !p.dead && wusdOf(p) > 0).reduce((a, p) => a + wusdOf(p) * 10000 * c.fx, 0)) + '</b> 都还没到账，要去申请；导入后这里按预算来源列出健康度和钱包</span></h3><div class="tbl-wrap"><table class="tbl"><thead><tr><th>规划名称</th><th>IT 预算项</th><th class="num">金额（万美金）</th><th class="num">折合 ¥</th><th class="num">目标</th><th>所属花钱项目</th></tr></thead><tbody>' +
@@ -4331,7 +4379,7 @@ function renderBudget() {
     : '';
   wrap.innerHTML = (sum ? '<div class="sum-line">' + sum + '</div>' : '') +
     moneyChartHtml(c, d) +
-    (items.length ? '<h3 class="sec-title">来源健康度（执行率）</h3>' + srcHealthHtml(c, d, { full: true }) : '') + plansOnly +
+    (items.length ? '<h3 class="sec-title">来源健康度（' + (v.pre ? '到账' : '执行率') + '）</h3>' + srcHealthHtml(c, d, { full: true }) : '') + plansOnly +
     walletHtml(c, d) + exclHint + specialHint + '<div style="margin-top:16px">' + grantFlowHtml(c, c.Y) + '</div>';
 }
 
@@ -4345,7 +4393,7 @@ function renderPO() {
     return;
   }
   const d = c.poDecision;
-  const decNameBy = {}; ((c.poDecision && c.poDecision.rows) || []).forEach(r => { if (r.code) decNameBy[r.code] = r.decName; });   // 台账里也用 IT 系统里的预算项名（和下 PO、对账时看到的一致）
+  const decNameBy = {}; ((c.poDecision && c.poDecision.rows) || c.srcRows || []).forEach(r => { if (r.code) decNameBy[r.code] = r.decName; });   // 台账里也用 IT 系统里的预算项名（和下 PO、对账时看到的一致）
   const wl = x => (x.proj && c.hasProj ? '<b>' + esc(x.proj) + '</b> / ' : (c.hasProj ? '<span class="muted">未区分项目</span> / ' : '')) + esc(decNameBy[x.code] || x.name || x.code || '—');
   const byStart = (a, b) => (b.startDate || '').localeCompare(a.startDate || '');
   const all = Object.values(c.byPo);
@@ -4488,6 +4536,17 @@ function renderData() {
   const pvNoFile = pvNeed.length > 0 && pvNeed.every(k => (state.parseVerNoFile || []).indexOf(k) >= 0);   // 数据集文件夹里没有这类文件（以前是手动导入的）
   const canReread = !!(dirHandle && !pvNoFile);
   const dataStale = upd('po').stale || upd('exec').stale;
+  /* ---- 花钱项目：数据里有哪些项目名（项目标识 = 数据集子文件夹名）。改过名、数据翻倍的，在这里看得见、也能手动并 ---- */
+  const pNames = projectNamesInState();
+  const pStat = n => { let sn = 0, po = 0; (state.execSnaps || []).forEach(x => { if ((x.byProject || {})[n]) sn++; }); Object.values(state.poDataByYear || {}).forEach(dd => (dd.rows || []).forEach(r => { if (r && r.proj === n) po++; })); return '快照 ' + sn + ' 份' + (po ? ' · PO 明细 ' + po + ' 行' : ''); };
+  const pGone = datasetProjects ? pNames.filter(n => datasetProjects.indexOf(n) < 0) : [];
+  const projectsRow = pNames.length
+    ? row('📂', pGone.length ? 'warn' : 'ok', '花钱项目',
+      pNames.map(n => '<b>' + esc(n) + '</b> <span class="muted">' + pStat(n) + '</span>' + (pGone.indexOf(n) >= 0 ? ' <span class="warn">数据集里已经没有这个文件夹</span>' : '')).join('　'),
+      '项目标识 = 数据集里的子文件夹名，别带年份尾缀（平台上的项目名带年份尾缀没关系）。文件夹改了名，看板会自动并到一起；没并上的，点下面手动并。',
+      '') +
+      (pNames.length > 1 ? '<details class="fold"><summary>项目文件夹改过名、数据翻倍了？在这里并到一起</summary><div class="grp" style="margin-top:6px"><span class="grp-lab">把</span><select class="cell-in" id="projMergeFrom">' + pNames.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('') + '</select><span class="grp-lab">并进</span><select class="cell-in" id="projMergeTo">' + pNames.slice().reverse().map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('') + '</select>' + smallBtn('proj:merge', '并进去', 'primary') + '<span class="muted">同一个项目的新旧两份并成一份：以后都叫「并进」的那个名字，重复的去掉。并之前自动备份</span></div></details>' : '')
+    : '';
   $('#dataMgmt').innerHTML =
     row('💾', fileHandle ? (fileConnected ? 'ok' : 'warn') : (recentHandle ? 'warn' : 'none'), '数据文件 budget.json',
       fileHandle ? (fileConnected ? '已连接，每次改动自动写入' : '未连接——数据暂存浏览器缓存，不丢') : (recentHandle ? '未连接——浏览器重启后要重新授权；数据暂存浏览器缓存，不丢。点「重新连接」就行，不用再选文件' : '还没设置'),
@@ -4499,6 +4558,7 @@ function renderData() {
         : '<span class="bad">要重新授权</span>——浏览器没有这个文件夹的读取权限，打开时的自动扫描被跳过了；点右边的「授权并扫描数据集」') : '还没设置',
       '每个花钱项目一个子文件夹（名字自己起，定后不改），该项目的执行表、PO 明细、预算授予都丢进去；团队 Excel 放根目录。打开看板自动扫描导入，重复的文件自动跳过。',
       dirHandle ? smallBtn('dataset:scan', datasetPerm === 'granted' ? '扫描数据集' : '授权并扫描数据集', datasetPerm === 'granted' ? '' : 'primary', ' title="有新文件没自动导进来时点它"') + smallBtn('dataset:set', '更换文件夹') : smallBtn('dataset:set', '设置数据集文件夹', 'primary')) +
+    projectsRow +
     row('📥', dataStale ? 'warn' : 'ok', '平台数据',
       'PO 明细 ' + upd('po').txt + '　·　执行表 ' + upd('exec').txt + '　·　预算授予 ' + (gUpd ? esc(gUpd) : '<span class="muted">还没导入</span>') + '　·　团队 ' + upd('team').txt,
       '平时靠数据集自动导入。临时手动导入（拖文件）时，执行表和预算授予要填属于哪个花钱项目。',
@@ -4998,6 +5058,15 @@ async function handleAction(action, el, e) {
     t.scrollIntoView({ behavior: 'smooth', block: 'start' }); return;
   }
   if (action === 'health:toggle') { healthOpen = !healthOpen; renderNow(); return; }
+  if (action === 'proj:merge') {   // 手动把一个项目并进另一个（项目文件夹改了名、自动没认出来的时候用）
+    const from = ($('#projMergeFrom') || {}).value || '', to = ($('#projMergeTo') || {}).value || '';
+    if (!from || !to) return warn('先选两个项目');
+    if (from === to) return warn('两边选的是同一个项目');
+    if (!confirm('把「' + from + '」并进「' + to + '」：以后都叫「' + to + '」，两份都有的留「' + to + '」那份、重复的去掉。确认？')) return;
+    try { const t0 = new Date(); localStorage.setItem('budgetDash.autobak', JSON.stringify({ t: todayStr() + ' ' + t0.toTimeString().slice(0, 5), data: state })); } catch (e) { }
+    if (!mergeProjectInto(from, to)) return warn('「' + from + '」名下没有数据，不用并');
+    save(); renderData(); notify('已把「' + from + '」并进「' + to + '」。'); return;
+  }
   if (action === 'early:del') {   // 去年提前花的：删一行
     const e0 = state.years[curYear()] = (state.years[curYear()] || defaultYearParams()); e0.early = (e0.early || []).filter((r, i) => i !== +(el.dataset.i)); delete e0.earlyAuto;   // 用户动过：之后一直按用户的
     save(); renderNow(); renderBudget(); renderData(); return;
@@ -5289,10 +5358,12 @@ document.addEventListener('change', e => {
           state.execSnaps = obj.execSnaps || []; state.poDataByYear = obj.poDataByYear || {}; state.grantLogs = obj.grantLogs || []; if (obj.grantData) state.grantData = obj.grantData; state.grantAttr = obj.grantAttr || {}; if (obj.changeLog) state.changeLog = obj.changeLog; if (obj.lastImportAt) state.lastImportAt = obj.lastImportAt; state.changes = null;
           if (obj.importLogs) state.importLogs = obj.importLogs; if (obj.projPrints) state.projPrints = obj.projPrints; if (obj.projAlias) state.projAlias = obj.projAlias;
           save(); notify('数据已恢复');
+          try { repairAfterLoad(); } catch (e) { }
         } else {
           if (!Array.isArray(obj.plans)) throw new Error('格式不符');
           if ((state.plans.length || state.execSnaps.length) && !confirm('导入全量包将覆盖当前全部数据，确认？')) return;
           state = obj; save(); notify('恢复成功');
+          try { repairAfterLoad(); } catch (e) { }
         }
       } catch (err) { warn('导入失败：不是本看板导出的备份文件'); }
     };
@@ -5349,10 +5420,7 @@ function renderAll() {
     }
   } catch (e) { }
   // 数据都载入之后：项目文件夹改了名、旧版本下重新导入过、数据已经翻倍的，并到一起（见 repairRenamedProjects）
-  try {
-    const rg = repairRenamedProjects();
-    if (rg.length) { save(); notify('项目文件夹改名了，已经并到一起：' + rg.map(x => '「' + x.from + '」→「' + x.to + '」').join('、') + '。重复的那份已去掉，数字恢复了。'); }
-  } catch (e) { }
+  try { repairAfterLoad(); } catch (e) { }
   // 数据都载入之后：把去年 12 月「下 1 月 PO」的安排带进新年的「去年提前花的」（用户没动过的话，见 syncEarly）
   try { if (syncEarly()) save(); } catch (e) { }
 })();
