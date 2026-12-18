@@ -682,13 +682,35 @@ async function loadFromHandle(h, silent) {
   if (!silent) notify('已载入 ' + (f.name || 'budget.json') + '（更新于 ' + new Date(f.lastModified).toLocaleString() + '）');
   const b = $('#quickLoadBtn'); if (b) b.style.display = 'none';
 }
-// 数据集文件夹：一级子文件夹名 = 花钱项目标识（文件的项目归属靠它，不靠程序猜测）；根目录下的文件不属于任何项目
-async function walkDir(dir, out, depth, proj) {
+/* ---- 一份文件是哪一年的数据（用户 2026-12-18：27 年的钱慢慢来了、26 年的还在收尾，「这次下载的平台数据是 27 年的，下次又是 26 年的，会不会引起冲突」）。
+   执行表里一个日期都没有，PO 明细也没有年度列。原来执行表按文件日期归年、PO 明细按顶栏选中的年度归年，平时没问题，
+   交接期（12 月到 2 月）两头都会猜错：27 年的执行表今天下载就成了「26 年 12 月的快照」；1 月以后导 26 年的收尾数据又被当成 27 年的。
+   现在按这个顺序认（见 importParsed）：
+     ① 年份文件夹：数据集根目录下名字是 4 位年份的文件夹（数据集/2027/IT项目A/…），里面的文件就算那一年——执行表、PO 明细、授予流水都认；
+     ② PO 明细：文件里「费用起止时间」哪一年出现得最多（服务期一定跨在那一年里）；
+     ③ 文件名里单独出现的 4 位年份（项目总览_2027.xlsx；和别的数字连在一起的不算，如 20261218）——只认和当前年份差不多的，别把编号当成年份；
+     ④ 执行表没有日期：跟着同一批里同一个项目的 PO 明细认出的年度；
+     ⑤ 都没有：PO 明细、授予流水按顶栏选中的年度，执行表按文件日期（原来的办法）。
+   没放在年份文件夹里、文件名里也没有年度的，行为和原来一样 ---- */
+const YEAR_FOLDER_RE = /^(20\d{2})$/;
+const nameYear = name => { const m = String(name || '').replace(/\.[^.]+$/, '').match(/(?<!\d)(20\d{2})(?!\d)/); return m && Math.abs(+m[1] - new Date().getFullYear()) <= 1 ? m[1] : ''; };
+function inferPoYear(rows) {
+  const cnt = {}; let n = 0;
+  (rows || []).forEach(r => { const ys = new Set([r.startDate, r.endDate].map(d => String(d || '').slice(0, 4)).filter(y => /^20\d{2}$/.test(y))); if (!ys.size) return; n++; ys.forEach(y => { cnt[y] = (cnt[y] || 0) + 1; }); });
+  const top = Object.entries(cnt).sort((a, b) => b[1] - a[1]);
+  return n && top[0][1] >= n && !(top[1] && top[1][1] === top[0][1]) ? top[0][0] : '';   // 平均每行至少提到它一次、而且没有打平的才算认得出
+}
+// 数据集文件夹：一级子文件夹名 = 花钱项目标识（文件的项目归属靠它，不靠程序猜测）；根目录下的文件不属于任何项目。
+// 根目录下名字是 4 位年份的文件夹是「年份文件夹」：里面再分花钱项目（见上面「一份文件是哪一年的数据」）
+async function walkDir(dir, out, depth, proj, year) {
   depth = depth || 0;
   if (depth > 3) return;
   for await (const [name, h] of dir.entries()) {
-    if (h.kind === 'file') { if (/\.(xlsx|xls|csv)$/i.test(name)) out.push({ file: await h.getFile(), project: proj || '' }); }
-    else if (h.kind === 'directory') await walkDir(h, out, depth + 1, proj || name);
+    if (h.kind === 'file') { if (/\.(xlsx|xls|csv)$/i.test(name)) out.push({ file: await h.getFile(), project: proj || '', year: year || '' }); }
+    else if (h.kind === 'directory') {
+      const yr = !proj && !year && YEAR_FOLDER_RE.test(name) ? name : '';
+      await walkDir(h, out, depth + 1, yr ? '' : (proj || name), year || yr);
+    }
   }
 }
 function fileSnapDate(f) {
@@ -738,7 +760,7 @@ async function scanDataset(manual, force) {
   try { await walkDir(dirHandle, files); } catch (e) { if (manual) warn('读取文件夹失败：' + e.message); return false; }
   let known = {};
   try { known = JSON.parse(localStorage.getItem('budgetDash.dataset') || '{}'); } catch (e) { }
-  const sigOf = it => it.project + '|' + it.file.name + '|' + it.file.size + '|' + it.file.lastModified;   // 含所在文件夹：挪动过 = 新文件
+  const sigOf = it => (it.year ? it.year + '::' : '') + it.project + '|' + it.file.name + '|' + it.file.size + '|' + it.file.lastModified;   // 含所在文件夹（在年份文件夹里的还带年份）：挪动过 = 新文件；老放法的签名不变，不会因此全部重读
   const verNeed = PARSE_KEYS.filter(k => (force ? PARSE_KEYS : parseVerNeed()).indexOf(k) >= 0);   // 解析规则变了的类别
   // 规则变了的类别：已经重读的、或根本没有这类数据可重读的，记为已更新；剩下的（以前是手动导入的）继续在首页提示，
   // 并记下其中"数据集文件夹里没有这类文件"的，提示改成手动导入
@@ -789,7 +811,7 @@ async function importFilesAuto(items, opts) {
       const kind = detectKind(rows);
       if (opts.onKind) opts.onKind(it, kind);
       if (it._new === false && opts.verNeed && opts.verNeed.indexOf(kind) < 0) continue;   // 规则没变的类别：读一下只为确认类型，不重新导入
-      const rec = { name: f.name, project: it.project || '', kind, rows, file: f, snapDate: fileSnapDate(f) };
+      const rec = { name: f.name, project: it.project || '', kind, rows, file: f, snapDate: fileSnapDate(f), year: it.year || '', yearName: it.year ? '' : nameYear(f.name) };   // year：年份文件夹声明的（认它）；yearName：文件名里看出来的（只是线索，见 importParsed）
       if (kind === 'team') { try { rec.sheets = await parseAllSheets(f); } catch (e) { } }
       parsed.push(rec);
     } catch (err) {
@@ -798,7 +820,7 @@ async function importFilesAuto(items, opts) {
     }
   }
   const r = importParsed(parsed);
-  if (r.touched && !opts.noLog) recordImportLog(calc());   // 每次导入记一份决策快照（并回测上次的估计）
+  if (r.touched && !opts.noLog && r.years.indexOf(String(curYear())) >= 0) recordImportLog(calc());   // 每次导入记一份决策快照（并回测上次的估计）；只导了别的年度的文件时，顶栏这一年没变，不记
   return r;
 }
 // 已导入过的花钱项目（子文件夹名），供手动导入时选择
@@ -807,24 +829,25 @@ function knownProjects() {
   (state.execSnaps || []).forEach(x => Object.keys(x.byProject || {}).forEach(p => s.add(p)));
   return Array.from(s).sort();
 }
-// 导入核心（数据集自动扫描与手动拖拽共用）。items = [{name, project, kind, rows, sheets?, snapDate, file?, error?}]
+// 导入核心（数据集自动扫描与手动拖拽共用）。items = [{name, project, kind, rows, sheets?, snapDate, file?, year?, yearName?, error?}]
+//   year = 年份文件夹声明的年度（认它）；yearName = 文件名里看出来的年度（只是线索）。一份文件归哪一年，见上面「一份文件是哪一年的数据」
 // project = 花钱项目标识（文件所在的一级子文件夹名）。执行表没有项目列，必须带 project 才导入。
 // PO 明细：每个项目文件夹取最新的一份（每次导出都是全年全量，旧的已被新的覆盖），只替换这个项目的行，别的项目原来的行保留。
 // 团队配置：留着的旧文件里取最新的一份。file.lastModified = 文件修改时间；手动导入没有 file 时同项目的后一个覆盖前一个。
 // 预算授予：同样按项目文件夹取最新的一份。每次导入后自动和上一次比，认出这段时间发生的事（detectImportChanges）。
 function importParsed(items) {
-  const Y = curYear();
+  const Y = curYear(), YS = String(Y);
   const parts = [];
   const poFiles = [], execFiles = [], teamFiles = [], grantFiles = [];
-  // 变化识别用：导入前的样子
+  // 变化识别用：导入前的样子——只看顶栏选中的这一年（「相比上次导入」是同一年度里前后比，两年的数据不混着比）
   const poPrev = (state.poDataByYear || {})[Y];
   const before = {
     po: poPrev && (poPrev.rows || []).length ? { at: poPrev.updatedAt, asOf: poPrev.asOf, rows: poPrev.rows } : null,
-    exec: latestExecRows() ? execCompact(latestExecRows()) : null,
-    grants: JSON.parse(JSON.stringify(grantEntriesAll())), grantsOk: grantEntriesAll().length > 0,
+    exec: latestExecRows(Y) ? execCompact(latestExecRows(Y)) : null,
+    grants: JSON.parse(JSON.stringify(grantEntriesOf(Y))), grantsOk: grantEntriesOf(Y).length > 0,
     team: JSON.stringify([state.team, state.teamPlan]), teamOk: (state.team || []).length > 0
   };
-  const prevAt = state.lastImportAt || '';
+  const prevAt = ((state.lastImportByYear || {})[Y]) || (state.lastImportAt && inYear(state.lastImportAt, Y) ? state.lastImportAt : '');   // 「上次导入」按年记；以前只有全局一份，只在本年度的才拿来用
   items.forEach((it, idx) => {
     if (it.error) { parts.push('❌ ' + it.name + '：' + it.error); return; }
     if (!it.kind) { parts.push('⚠️ ' + it.name + '：未能识别类型，已跳过'); return; }
@@ -833,7 +856,8 @@ function importParsed(items) {
     if (it.kind === 'po') {
       try {
         const r = parsePoRows(it.rows);
-        poFiles.push({ project: it.project || '', name: it.name, mt, idx, r });
+        const dec = it.year || '', inf = inferPoYear(r.rows), nm = dec ? '' : (it.yearName || '');   // dec：年份文件夹声明的；inf：按费用起止时间认出来的；nm：文件名里的
+        poFiles.push({ project: it.project || '', name: it.name, mt, idx, r, dec, inf, nm, year: dec || inf || nm || YS });
         learnProjectAlias(r.rows, it.project);
         parts.push('📄 ' + it.name + '（PO明细' + tag + '）：' + r.rows.length + ' 行');
         if (!r.hasEndCol) parts.push('⚠️ ' + it.name + '（PO明细' + tag + '）：没找到「费用结束时间」列（表头要有"费用结束/截止/到期"或"费用起止"）——服务期只能按各 PO 的月度金额推断，当月 PO 的预测可能被算成返还');
@@ -841,7 +865,7 @@ function importParsed(items) {
       } catch (err) { parts.push('❌ ' + it.name + '（PO明细）：' + err.message); }
     } else if (it.kind === 'exec') {
       if (!it.project) { parts.push('⚠️ ' + it.name + '（执行表）：不在花钱项目的子文件夹里，未导入——请放进对应项目的子文件夹'); return; }
-      try { execFiles.push({ name: it.name, project: it.project, date: it.snapDate, rows: parseExecRows(it.rows) }); }
+      try { execFiles.push({ name: it.name, project: it.project, date: it.snapDate, rows: parseExecRows(it.rows), year: it.year || '', yearName: it.yearName || '', yearFrom: '' }); }
       catch (err) { parts.push('❌ ' + it.name + '（执行表）：' + err.message); }
     } else if (it.kind === 'team') {
       let persons = null, tPlan = null;
@@ -851,7 +875,7 @@ function importParsed(items) {
       if (!persons.length) { parts.push('⚠️ ' + it.name + '（团队配置）：未识别到人员（需要 PO/OD 页签+姓名/单价列，或 类型/人数/单价 列）'); return; }
       teamFiles.push({ name: it.name, mt, idx, persons, tPlan, tNotes });
     } else if (it.kind === 'grants') {
-      try { grantFiles.push({ project: it.project || '', name: it.name, mt, idx, rows: parseGrantRows(it.rows) }); }
+      try { grantFiles.push({ project: it.project || '', name: it.name, mt, idx, rows: parseGrantRows(it.rows), year: it.year || '', yearName: it.yearName || '' }); }
       catch (err) { parts.push('❌ ' + it.name + '（预算授予）：' + err.message); }
     }
   });
@@ -870,41 +894,68 @@ function importParsed(items) {
     team.tNotes.forEach(n => parts.push('ℹ️ ' + n));
     kinds.push('team');
   }
-  // 预算授予流水：每个项目文件夹取最新的一份；按年存（文件里「年度」列出现最多的那一年，没有年度列就归到当前选中的年度）
-  const gBy = {};
-  grantFiles.forEach(f => { if (!gBy[f.project] || latest([gBy[f.project], f]) === f) gBy[f.project] = f; });
+  // 预算授予流水：每个项目文件夹取最新的一份；按年存——年份文件夹 > 文件里「年度」列出现最多的那一年 > 文件名里的年度 > 当前选中的年度
+  const gYear = f => f.gy || (f.gy = String(f.year || grantYearOf(f.rows) || f.yearName || Y));
+  const gBy = {};   // 按「年度 + 项目文件夹」各取最新的一份：两年的授予流水互不覆盖
+  grantFiles.forEach(f => { const k = gYear(f) + '|' + f.project; if (!gBy[k] || latest([gBy[k], f]) === f) gBy[k] = f; });
   Object.values(gBy).forEach(f => {
-    const gy = grantYearOf(f.rows) || Y, store = grantDataOf(gy);
+    const gy = gYear(f), store = grantDataOf(gy), colY = grantYearOf(f.rows);
     store[f.project] = { updatedAt: todayStr(), rows: f.rows, prev: store[f.project] || null };
-    parts.push('📄 ' + f.name + '（预算授予' + (f.project ? '·' + f.project : '') + '）：' + f.rows.length + ' 行' + (grantYearOf(f.rows) ? '，年度 ' + gy : '') + (gy !== Y ? '——归到 ' + gy + ' 年；现在看的是 ' + Y + ' 年，切到 ' + gy + ' 年才看得到' : ''));
+    parts.push('📄 ' + f.name + '（预算授予' + (f.project ? '·' + f.project : '') + '）：' + f.rows.length + ' 行，年度 ' + gy +
+      (f.year && colY && f.year !== colY ? '⚠️ 放在 ' + f.year + ' 年的文件夹里，但文件「年度」列里最多的是 ' + colY + ' 年——确认一下文件放对了没有（已按文件夹存）' : '') +
+      (gy !== YS ? '——归到 ' + gy + ' 年；现在看的是 ' + Y + ' 年，切到 ' + gy + ' 年才看得到' : ''));
     kinds.push('grants');
   });
-  const poBy = {};
-  poFiles.forEach(f => { if (!poBy[f.project] || latest([poBy[f.project], f]) === f) poBy[f.project] = f; });
+  // 每个「年度 + 项目文件夹」取最新的一份：同一批里可以有两年的文件（数据集/2026/IT项目B 和 数据集/2027/IT项目B），互不覆盖。
+  // 每份归哪一年在读文件时就定了：年份文件夹 > 费用起止时间 > 文件名里的年度 > 顶栏选中的年度
+  const poBy = {}, poByProj = {};
+  poFiles.forEach(f => { const k = f.year + '|' + f.project; if (!poBy[k] || latest([poBy[k], f]) === f) poBy[k] = f; });
   const poChosen = Object.values(poBy);
-  poFiles.filter(f => poBy[f.project] !== f).forEach(f => parts.push('ℹ️ ' + f.name + '（PO明细' + (f.project ? '·' + f.project : '') + '）：同一文件夹里有更新的导出，以「' + poBy[f.project].name + '」为准'));
-  let asOf = 0;
+  poChosen.forEach(f => { (poByProj[f.project] = poByProj[f.project] || []).push(f); });
+  poFiles.filter(f => poBy[f.year + '|' + f.project] !== f).forEach(f => parts.push('ℹ️ ' + f.name + '（PO明细' + (f.project ? '·' + f.project : '') + '，' + f.year + ' 年）：同一个文件夹里这一年度有更新的导出，以「' + poBy[f.year + '|' + f.project].name + '」为准'));
+  poChosen.forEach(f => {
+    const tag = '（PO明细' + (f.project ? '·' + f.project : '') + '）';
+    if (f.dec && f.inf && f.dec !== f.inf) parts.push('⚠️ ' + f.name + tag + '：放在 ' + f.dec + ' 年的文件夹里，但里面的费用起止时间大多在 ' + f.inf + ' 年——确认一下文件放对了没有（已按 ' + f.dec + ' 年存）');
+    else if (f.dec && f.nm && f.dec !== f.nm) parts.push('⚠️ ' + f.name + tag + '：放在 ' + f.dec + ' 年的文件夹里，但文件名里的年度是 ' + f.nm + '——已按文件夹存');
+    else if (!f.dec && f.year !== YS) parts.push('ℹ️ ' + f.name + tag + '：顶栏现在看的是 ' + Y + ' 年，这份按 ' + f.year + ' 年存了（' + (f.inf === f.year ? '费用起止时间大多在 ' + f.inf + ' 年' : '文件名里的年度') + '），切到 ' + f.year + ' 年才看得到');
+  });
+  const poGroups = {};
+  poChosen.forEach(f => { (poGroups[f.year] = poGroups[f.year] || []).push(f); });
+  let asOf = 0;   // 顶栏这一年的（变化识别用）
   if (poChosen.length) {
     state.poDataByYear = state.poDataByYear || {};
     // 只替换这次导入的项目文件夹，别的项目的行保留。早期导入的行没记所属文件夹（分不清来自哪个文件），一律丢掉：
     // 它们本来就是从同样的导出文件读来的，那些项目再导入时会重新读进来；留着反而会和新行重复
-    const replaced = {};
-    poChosen.forEach(f => { replaced[f.project] = 1; f.r.rows.forEach(x => { x.proj = f.project; }); asOf = Math.max(asOf, f.r.asOf); });
-    const kept = (poPrev && poPrev.rows || []).filter(r => r.proj != null && !replaced[r.proj]);
-    const newAll = kept.concat(...poChosen.map(f => f.r.rows));
-    state.poDataByYear[Y] = { updatedAt: todayStr(), asOf, rows: newAll };
-    // 快照留存：每次导入留一份摘要（每张 PO 一行：金额、状态、已执行、预测），保留最近 6 次；完整的历史在平台导出文件里
-    state.poDataByYear[Y].history = ((poPrev && poPrev.history) || []).slice(-5).concat([{ at: todayStr(), asOf, rows: poCompact(newAll, asOf) }]);
+    Object.keys(poGroups).forEach(py => {
+      const prev = (state.poDataByYear || {})[py], replaced = {}, asOfY = poGroups[py].reduce((mx, f) => Math.max(mx, f.r.asOf), 0);
+      poGroups[py].forEach(f => { replaced[f.project] = 1; f.r.rows.forEach(x => { x.proj = f.project; }); });
+      const kept = (prev && prev.rows || []).filter(r => r.proj != null && !replaced[r.proj]);
+      const newAll = kept.concat(...poGroups[py].map(f => f.r.rows));
+      state.poDataByYear[py] = { updatedAt: todayStr(), asOf: asOfY, rows: newAll };
+      // 快照留存：每次导入留一份摘要（每张 PO 一行：金额、状态、已执行、预测），保留最近 6 次；完整的历史在平台导出文件里
+      state.poDataByYear[py].history = ((prev && prev.history) || []).slice(-5).concat([{ at: todayStr(), asOf: asOfY, rows: poCompact(newAll, asOfY) }]);
+      if (py === YS) asOf = asOfY;
+    });
     touch('po');
     kinds.push('po');
   }
   const notes = [];
   if (execFiles.length) {
+    // 执行表归哪一年：年份文件夹 > 文件名里的年度 > 同一批里同一个项目的 PO 明细认出的年度 > 文件日期。同一日期、不同年度的是两份快照
     execFiles.forEach(x => {
-      const ex = state.execSnaps.find(s => s.date === x.date);
-      if (ex) { ex.byProject = ex.byProject || {}; ex.byProject[x.project] = x.rows; }
-      else state.execSnaps.push({ date: x.date, byProject: { [x.project]: x.rows }, rows: {} });
-      parts.push('📄 ' + x.name + '（执行表·' + x.project + '）→ 快照 ' + x.date);
+      const dy = String(x.date || '').slice(0, 4);
+      if (x.year) x.yearFrom = '年份文件夹';
+      else if (x.yearName) { x.year = x.yearName; x.yearFrom = '文件名里的年度'; }
+      else {
+        const pl = poByProj[x.project] || [];
+        if (pl.length === 1 && (pl[0].dec || pl[0].inf)) { x.year = pl[0].year; x.yearFrom = '同一批里这个项目的 PO 明细'; }
+        else if (pl.length > 1) notes.push({ text: '这一批里「' + x.project + '」有 ' + pl.length + ' 个年度的 PO 明细，执行表「' + x.name + '」认不出是哪一年的，按文件日期算作 ' + dy + ' 年——要按别的年度算，把它放进年份文件夹，或在文件名里带上年度', year: dy });
+      }
+      const xy = x.year || dy;
+      const ex = state.execSnaps.find(s => s.date === x.date && snapYear(s) === xy);
+      if (ex) { ex.byProject = ex.byProject || {}; ex.byProject[x.project] = x.rows; if (x.year) ex.year = x.year; }
+      else { const rec = { date: x.date, byProject: { [x.project]: x.rows }, rows: {} }; if (x.year) rec.year = x.year; state.execSnaps.push(rec); }
+      parts.push('📄 ' + x.name + '（执行表·' + x.project + '）→ ' + xy + ' 年的快照 ' + x.date + (x.year && x.year !== dy ? '（文件日期在 ' + dy + ' 年，按' + x.yearFrom + '算作 ' + x.year + ' 年）' : ''));
     });
     state.execSnaps.sort((a, b) => a.date < b.date ? -1 : 1);
     const dates = execFiles.map(x => x.date);
@@ -912,28 +963,34 @@ function importParsed(items) {
     touch('exec');
     kinds.push('exec');
   }
-  // 导入提醒（放错文件夹、缺项目等）：留在风险区，下次导入时替换
+  // 导入提醒（放错文件夹、缺项目等）：留在风险区，下次导入时替换。记着年度，只在那一年的首页上显示
   const dropped = items.filter(it => it.kind === 'exec' && !it.project);
-  dropped.forEach(it => notes.push('「' + it.name + '」（执行表）没有花钱项目归属，未导入——请把它放进对应花钱项目的子文件夹'));
-  state.importNotes = notes.map(text => ({ date: todayStr(), text }));
-  notes.forEach(n => parts.push('⚠️ ' + n));
-  // 变化识别：导入后和导入前比
-  const touched = !!(poChosen.length || execFiles.length || team || Object.keys(gBy).length);
+  dropped.forEach(it => notes.push({ text: '「' + it.name + '」（执行表）没有花钱项目归属，未导入——请把它放进对应花钱项目的子文件夹', year: YS }));
+  state.importNotes = notes.filter(n => n && n.text).map(n => ({ date: todayStr(), text: n.text, year: n.year || '' }));
+  state.importNotes.forEach(n => parts.push('⚠️ ' + n.text));
+  // 变化识别：导入后和导入前比——只比顶栏选中的这一年。只导了别的年度的文件时，这一年的「上次导入」不动
+  const execY = execFiles.filter(x => (x.year || String(x.date || '').slice(0, 4)) === YS), grantsY = Object.values(gBy).some(f => +gYear(f) === Y);
+  const touched = !!(poChosen.length || execFiles.length || team || Object.keys(gBy).length), touchedY = !!(poGroups[YS] || execY.length || grantsY || team);
+  const years = Array.from(new Set([].concat(Object.keys(poGroups), execFiles.map(x => x.year || String(x.date || '').slice(0, 4)), Object.values(gBy).map(f => gYear(f)), touchedY ? [YS] : [])));
   let changes = null;
-  if (touched) {
+  if (touchedY) {
     const after = {
-      po: poChosen.length ? { at: todayStr(), asOf, rows: state.poDataByYear[Y].rows } : null,
-      exec: execFiles.length && latestExecRows() ? execCompact(latestExecRows()) : null,
-      grants: Object.keys(gBy).length ? grantEntriesAll() : null,
+      po: poGroups[YS] ? { at: todayStr(), asOf, rows: state.poDataByYear[Y].rows } : null,
+      exec: execY.length && latestExecRows(Y) ? execCompact(latestExecRows(Y)) : null,
+      grants: grantsY ? grantEntriesOf(Y) : null,
       team: JSON.stringify([state.team, state.teamPlan])
     };
-    changes = state.changes = { at: todayStr(), prevAt, items: detectImportChanges(before, after) };
+    const prevCh = state.changes, prevChY = prevCh && (prevCh.year || String(prevCh.at || '').slice(0, 4));
+    if (prevCh && prevChY !== YS && !(state.changesByYear || {})[prevChY]) state.changesByYear = Object.assign({}, state.changesByYear, { [prevChY]: prevCh });   // 原来全局只有一份：先把它还给它所属的年度
+    changes = state.changes = { at: todayStr(), prevAt, year: Y, items: detectImportChanges(before, after) };
     state.changeLog = (state.changeLog || []).concat([changes]).slice(-40);
     state.lastImportAt = changes.at;
-    if (changes.items.length) parts.push('🔔 相比上次导入（' + (prevAt || '首次') + '）：' + changes.items.map(x => x.txt).join('；'));
-    else parts.push('🔔 相比上次导入（' + (prevAt || '首次') + '）没有发现变化');
-  }
-  return { text: parts.join('\n'), touched, kinds, changes };
+    state.lastImportByYear = Object.assign({}, state.lastImportByYear, { [Y]: changes.at });
+    state.changesByYear = Object.assign({}, state.changesByYear, { [Y]: changes });   // 每个年度各留一份最新的导入小结（首页只显示本年度的）   // 「上次导入」按年记：27 年的导入不会变成 26 年的「上次」
+    if (changes.items.length) parts.push('🔔 ' + Y + ' 年，相比上次导入（' + (prevAt || '首次') + '）：' + changes.items.map(x => x.txt).join('；'));
+    else parts.push('🔔 ' + Y + ' 年，相比上次导入（' + (prevAt || '首次') + '）没有发现变化');
+  } else if (touched) parts.push('🔔 这次导入没有涉及 ' + Y + ' 年的数据（顶栏现在看的年度）——' + Y + ' 年的看板没有变化');
+  return { text: parts.join('\n'), touched, kinds, changes, years };
 }
 // PO 明细行里的「IT项目名称/编码」→ 项目标识（子文件夹名）：从 PO 文件所在文件夹学到，取文件里出现最多的那个项目
 function learnProjectAlias(rows, project) {
@@ -949,21 +1006,23 @@ function learnProjectAlias(rows, project) {
 }
 // 快照的合并视图 = 各花钱项目各自最新数据的合计（某次只导了一个项目，另一个沿用上一次）；旧版合并快照原样保留
 // dates：本次导入涉及的快照日期——只对这些快照出提醒（历史快照重建但不重复提醒）
+// 「最新」只在同一年度里面找：交接期两年的快照都在，不能让 27 年的快照把 26 年的数沿用过来，反过来也一样
 function rebuildMergedRows(dates) {
   const warns = [];
   const list = state.execSnaps;
   const latest = {};
   list.forEach((s, i) => {
     if (!s.byProject || !Object.keys(s.byProject).length) return;
-    Object.assign(latest, s.byProject);
+    const sy = snapYear(s);
+    Object.keys(s.byProject).forEach(p => { latest[sy + '|' + p] = s.byProject[p]; });
     const merged = {};
-    Object.values(latest).forEach(rows => mergeExecRows(merged, rows));
-    const prev = list[i - 1], missing = [];
+    Object.keys(latest).filter(k => k.slice(0, 4) === sy).forEach(k => mergeExecRows(merged, latest[k]));
+    const prev = list[i - 1] && snapYear(list[i - 1]) === sy ? list[i - 1] : null, missing = [];
     // 某个项目从未按项目导入过时，它在新快照里会整体缺失 → 先沿用上一份并提醒，避免余额凭空消失
     if (prev && prev.rows) Object.entries(prev.rows).forEach(([c, o]) => {
       if (!merged[c] && ((o.itw.avail || 0) + (o.od.avail || 0)) > 0) { merged[c] = JSON.parse(JSON.stringify(o)); missing.push(o.name || c); }
     });
-    if (missing.length && dates && dates.indexOf(s.date) >= 0) warns.push('新快照（' + s.date + '）里缺少 ' + missing.join('、') + '，暂时沿用了上一份的数据——是否有一个花钱项目的执行表还没放进它的子文件夹？共享的预算项在补齐前余额会偏小');
+    if (missing.length && dates && dates.indexOf(s.date) >= 0) warns.push({ text: '新快照（' + s.date + '）里缺少 ' + missing.join('、') + '，暂时沿用了上一份的数据——是否有一个花钱项目的执行表还没放进它的子文件夹？共享的预算项在补齐前余额会偏小', year: sy });
     s.rows = merged;
   });
   return warns;
@@ -983,7 +1042,7 @@ function updateProjectPrints(execFiles) {
     let like = '', likeSim = 0;
     Object.keys(P).forEach(p => { if (p === x.project) return; const s = simVec(v, P[p].avail); if (s > likeSim) { likeSim = s; like = p; } });
     if (P[x.project] && like && likeSim - simVec(v, P[x.project].avail) >= 0.3 && likeSim >= 0.6)
-      warns.push('「' + x.project + '」文件夹里的执行表（' + x.name + '）更像「' + like + '」的——疑似放反。如是，把文件挪到另一个文件夹后重新导入即可覆盖');
+      warns.push({ text: '「' + x.project + '」文件夹里的执行表（' + x.name + '）更像「' + like + '」的——疑似放反。如是，把文件挪到另一个文件夹后重新导入即可覆盖', year: x.year || String(x.date || '').slice(0, 4) });
     else P[x.project] = { date: x.date, avail: v };   // 疑似放反时不更新指纹，提醒会一直保留到纠正
   });
   return warns;
@@ -1064,10 +1123,10 @@ function defaultState() {
     grantLogs: [],      // {date, code, amountCny, note}      授予流水（辅助，按日期自然分年）
     grantData: { byYear: {} }, grantAttr: {},   // grantData：授予流水按年存，byYear[年][项目] = {updatedAt, rows, prev}；grantAttr = 授予流水的规划归属：{授予单号|编码: 规划 id}
    // 平台导出的预算授予流水：byProject[项目] = {updatedAt, rows, prev}
-    changes: null, changeLog: [], lastImportAt: '',   // 本次导入相比上次发现了什么 / 历次记录 / 上次导入日期
+    changes: null, changesByYear: {}, changeLog: [], lastImportAt: '', lastImportByYear: {},   // 本次导入相比上次发现了什么 / 历次记录 / 上次导入日期（按年各记一份；lastImportAt 是全局的那份，留给旧数据）
     team: [],           // {id, kind:'po'|'od', name, headcount, rate, poGroup}  团队配置（跨年沿用；poGroup=归哪张 PO）
     teamPlan: [],       // {ym:'2026-11', kind, rate, count, note}  变动计划：从生效年月起同类型同单价人数的增量
-    execSnaps: [],      // {date, rows, byProject}  rows=按预算来源合并的视图；byProject[项目标识]=该项目原始行（v4）
+    execSnaps: [],      // {date, year?, rows, byProject}  rows=按预算来源合并的视图；byProject[项目标识]=该项目原始行（v4）；year=年份文件夹认出来的年度（没有就按日期归年）
     poDataByYear: {},   // {2026: {updatedAt, asOf, rows:[...]}}
     projAlias: {},      // PO 明细的「IT项目名称/编码」→ 项目标识（数据集子文件夹名）
     projPrints: {},     // 各项目的来源清单指纹（放反检查用）
@@ -1260,13 +1319,13 @@ const grantEntriesAll = () => { if (state.grantData && state.grantData.byProject
 const poCompact = (rows, asOf) => (rows || []).map(r => ({ no: r.poNo, nm: r.resName, st: r.status, amt: r.amount || 0, sd: r.startDate, ed: r.endDate, code: r.budgetCode, proj: r.proj || '',
   E: sum(Object.entries(r.months || {}), ([m, v]) => +m < asOf ? v : 0), F: sum(Object.entries(r.months || {}), ([m, v]) => +m >= asOf ? v : 0) }));   // E = 已执行合计，F = 预测合计
 const execCompact = rows => Object.entries(rows || {}).map(([code, r]) => ({ code, name: r.name, itwG: (r.itw && r.itw.granted) || 0, itwE: (r.itw && r.itw.exec) || 0, odG: (r.od && r.od.granted) || 0, odE: (r.od && r.od.exec) || 0 }));
-const latestExecRows = () => { const s = state.execSnaps || []; return s.length ? (s[s.length - 1].rows || {}) : null; };
+const latestExecRows = y => { const s = (state.execSnaps || []).filter(x => snapYear(x) === String(y)); return s.length ? (s[s.length - 1].rows || {}) : null; };   // 某一年最后一份快照的合并视图（列表按日期排好了）
 function detectImportChanges(before, after) {
   const items = [];
   if (after.po && before.po) {
     const pvByPo = {}, curByPo = {};
     poCompact(before.po.rows, before.po.asOf || 13).forEach(r => { const g = pvByPo[r.no] = pvByPo[r.no] || { no: r.no, nm: r.nm, st: r.st, E: 0, F: 0 }; g.E += r.E; g.F += r.F; g.st = r.st; });
-    poCompact(after.po.rows, after.asOf || 13).forEach(r => { const g = curByPo[r.no] = curByPo[r.no] || { no: r.no, nm: r.nm, st: r.st, sd: r.sd, ed: r.ed, amt: r.amt, E: 0, F: 0 }; g.E += r.E; g.F += r.F; g.st = r.st; g.amt = Math.max(g.amt, r.amt); });
+    poCompact(after.po.rows, after.po.asOf || 13).forEach(r => { const g = curByPo[r.no] = curByPo[r.no] || { no: r.no, nm: r.nm, st: r.st, sd: r.sd, ed: r.ed, amt: r.amt, E: 0, F: 0 }; g.E += r.E; g.F += r.F; g.st = r.st; g.amt = Math.max(g.amt, r.amt); });
     const news = [], closed = []; let exN = 0, exS = 0;
     Object.values(curByPo).forEach(g => {
       const o = pvByPo[g.no];
@@ -1630,6 +1689,7 @@ async function handleDrop(dt) {
   for (const en of entries) {
     const sub = [];
     await walkEntry(en, sub, '', true);
+    if (en.isDirectory && YEAR_FOLDER_RE.test(en.name)) sub.forEach(x => { x.year = en.name; });   // 直接拖进来的是一个年份文件夹
     // 直接拖进来的是一个项目文件夹（文件都在它的根下）→ 文件夹名就是项目
     if (en.isDirectory && sub.length && sub.every(x => !x.project)) sub.forEach(x => { x.project = en.name; });
     files.push(...sub);
@@ -1644,7 +1704,7 @@ async function handleFiles(list) {
     try {
       const rows = await parseWorkbookFile(f);
       if (!rows.length) { importCtx.files.push({ name: f.name, project, error: '空文件' }); continue; }
-      const rec = { name: f.name, project, kind: detectKind(rows), rows, file: f };
+      const rec = { name: f.name, project, kind: detectKind(rows), rows, file: f, year: (x && x.year) || '', yearName: x && x.year ? '' : nameYear(f.name) };
       if (rec.kind === 'team') { try { rec.sheets = await parseAllSheets(f); } catch (e) { } }
       importCtx.files.push(rec);
     } catch (err) {
@@ -1734,9 +1794,9 @@ async function importAll() {
   const noProjG = importCtx.files.find(f => f.kind === 'grants' && !(f.project || '').trim());
   if (noProjG) { warn('预算授予「' + noProjG.name + '」还没有指定花钱项目——预算授予是按花钱项目导出的，请在文件旁填写它属于哪个花钱项目。'); return; }
   const snapDate = ($('#snapDate') && $('#snapDate').value) || importCtx.snapDate || todayStr();
-  const items = importCtx.files.map(f => ({ name: f.name, kind: f.kind, rows: f.rows, sheets: f.sheets, project: (f.project || '').trim(), snapDate }));
+  const items = importCtx.files.map(f => ({ name: f.name, kind: f.kind, rows: f.rows, sheets: f.sheets, project: (f.project || '').trim(), snapDate, year: f.year || '', yearName: f.yearName || '' }));
   const r = importParsed(items);
-  if (r.touched) recordImportLog(calc());
+  if (r.touched && r.years.indexOf(String(curYear())) >= 0) recordImportLog(calc());   // 只导了别的年度的文件时，顶栏这一年没变，不记
   parseVerMark(r.kinds);   // 手动导入的数据是按当前规则解析的
   save(); closeModal();
   notify('导入完成：\n\n' + r.text + (r.touched ? '\n\n所有指标已自动重算。' : ''));
@@ -1760,6 +1820,7 @@ const yearParams = y => Object.assign({}, defaultYearParams(), (state.years || {
 const plansOf = y => (state.plans || []).filter(p => p.year === y);
 const poOf = y => (state.poDataByYear || {})[y] || null;
 const inYear = (d, y) => String(d || '').startsWith(String(y));
+const snapYear = s => s.year || String(s.date || '').slice(0, 4);   // 快照是哪一年的：年份文件夹 / 文件名 / 同批 PO 明细认出来的记在 year 上；没记的按快照日期（原来的办法）
 /* ---- 去年提前花的（跨年的 1 月 PO）。用户 2026-12-14：「我拿今年的预算下明年的po后，在系统上看，明年的预测和执行是有的，但是没有授予，也就是说我现在下一个10w的po，
    在明年会有一笔10w的预测，剩余的钱就是-10w，但是实际上的逻辑应该是我今年提前花了明年的预算，那就是说我明年的钱不用申请这么多了（相当于明年的申请和执行这部分钱都已经完成了）」
    记在年度参数里：years[年].early = [{ code, proj, amt }]（按预算项 × 花钱项目）。开启新年时从去年「下 1 月 PO」的安排里带过来（carryEarly），数据管理 → 决策设置里可以改。
@@ -1778,7 +1839,7 @@ function calc() {
   const early = {};   // '预算项|花钱项目' → 去年提前花的金额（见 earlyRows 上面的说明）
   earlyRows(Y).forEach(r => { const k = r.code + '|' + (r.proj || ''); early[k] = (early[k] || 0) + (+r.amt || 0); });
   const earlyOf = (code, pk) => early[code + '|' + (pk || '')] || 0, earlyC = code => sum(Object.keys(early).filter(k => k.slice(0, code.length + 1) === code + '|'), k => early[k]);
-  const snaps = [...(state.execSnaps || [])].filter(s => inYear(s.date, Y)).sort(byDate);
+  const snaps = [...(state.execSnaps || [])].filter(s => snapYear(s) === String(Y)).sort(byDate);
   const snap = snaps[snaps.length - 1] || null;
   const po = poOf(Y);
   const excl = m.excluded || [];
@@ -2842,7 +2903,7 @@ shortList.forEach(x => { const r = srcRows.find(y => y.code === x.code && y.decN
     dataAhead: !!(po && curM >= 1 && curM <= 12 && po.asOf > curM),   // 导出里的当前月比电脑时间超前（月底平台先换了列）
    // 今天几月几号：待办的截止时间要看日子，不能只知道月份
     projects, hasProj, byPo, poParsedOld, wallets, odRemainTotal, odOverList, specialRows,
-    importNotes: state.importNotes || [],
+    importNotes: (state.importNotes || []).filter(n => !n.year || +n.year === Y),   // 导入提醒按年显示（交接期两年的导入交替着来）
     odAsOfText: snap ? 'OD 执行截至 ' + (+snap.date.slice(5, 7)) + ' 月（平台口径，滞后约 1 个月）' : ''
   };
 }
@@ -2863,7 +2924,7 @@ function renderBanner() {
   // 只看平台数据新不新（PO 明细、执行表）；规划、团队配置不按天数催
   const chips = [];
   [['po', 'PO 明细'], ['exec', '执行表']].forEach(([k, label]) => {
-    const has = k === 'po' ? !!poOf(Y) : state.execSnaps.some(s => inYear(s.date, Y));
+    const has = k === 'po' ? !!poOf(Y) : state.execSnaps.some(s => snapYear(s) === String(Y));
     if (!has) { if (Y === new Date().getFullYear()) chips.push(label + '：今年还没导入'); return; }   // 往年、还没开始的年度不催
     const d = (state.updatedAt || {})[k];
     const days = d ? daysBetween(d, t) : null;
@@ -3853,7 +3914,7 @@ function renderNow() {
     const nyb = $('#newYearBox'); if (nyb) nyb.innerHTML = '';
     const ic = $('#importChanges');
     if (ic) {
-      const CH = (state.changes && inYear(state.changes.at, Y)) ? state.changes : null;   // 只看本年度的导入记录（新年的视图里不显示去年的）
+      const CH = (state.changesByYear || {})[Y] || ((state.changes && (state.changes.year || String(state.changes.at).slice(0, 4)) === String(Y)) ? state.changes : null);   // 只看本年度的导入记录（按年各留一份；以前只有全局一份，按日期归年）
       const pend = c.byPo ? Object.values(c.byPo).filter(g => g.status === 'OPEN' && g.phase === 'past' && g.frozen > 500) : [];
       // 数据和配置方面要留意的（原来的「需要留意」）：只在这里用标签显示，完整说明放悬停提示；点标签跳到对应的地方
       const noteTags = ag.notes.map(([lv, tag, txt, to]) => '<span class="stag ' + lv + '"' + (to ? ' data-action="goto:anchor" data-target="' + to + '"' : '') + ' title="' + esc(String(txt).replace(/<[^>]+>/g, '')) + '">' + (lv === 'info' ? 'ℹ ' : '⚠ ') + esc(tag) + '</span>').join('');
@@ -4093,6 +4154,7 @@ function drawChart(c) {
   // 累计执行率：一份执行表快照一个点（执行表的口径是「1–上月执行」：M 月导入的快照 = 到 M-1 月底的累计），同一个月取最后一份
   const pt = {};
   (c.snaps || []).forEach(s => {
+    if (+String(s.date || '').slice(0, 4) !== c.Y) return;   // 上一年 12 月就导进来的本年度快照不画（那时还没有执行，画出来会落到 12 月上）
     const mo = +String(s.date || '').slice(5, 7) - 1;
     if (!(mo >= 1) || !(c.planCnyTotal > 0)) return;
     pt[mo] = sum(c.codes, code => { const r = s.rows[code]; return r ? (r.itw.exec || 0) + (r.od.exec || 0) : 0; }) / c.planCnyTotal;
@@ -4333,7 +4395,7 @@ function renderData() {
       fileHandle ? smallBtn('data:saveFile', fileConnected ? '立即写入一次' : '重新连接')
         : (recentHandle ? smallBtn('data:saveFile', '重新连接', 'primary') + smallBtn('data:openFile', '换一个文件', 'ghost', ' title="仓库挪了位置、文件改了名，或想换成别的数据文件时用"') : smallBtn('data:saveFile', '选择数据文件', 'primary'))) +
     row('📁', dirHandle ? (datasetPerm === 'granted' ? 'ok' : 'warn') : 'none', '数据集文件夹',
-      dirHandle ? (datasetPerm === 'granted' ? '已连接' + (c.projects.length ? '：<b>' + c.projects.map(esc).join('、') + '</b>' : '') + (state.lastImportAt && inYear(state.lastImportAt, Y) ? '，上次导入 ' + esc(state.lastImportAt) : '')
+      dirHandle ? (datasetPerm === 'granted' ? '已连接' + (c.projects.length ? '：<b>' + c.projects.map(esc).join('、') + '</b>' : '') + (((state.lastImportByYear || {})[Y]) || (state.lastImportAt && inYear(state.lastImportAt, Y) ? state.lastImportAt : '') ? '，上次导入 ' + esc((state.lastImportByYear || {})[Y] || state.lastImportAt) : '')
         : '<span class="bad">要重新授权</span>——浏览器没有这个文件夹的读取权限，打开时的自动扫描被跳过了；点右边的「授权并扫描数据集」') : '还没设置',
       '每个花钱项目一个子文件夹（名字自己起，定后不改），该项目的执行表、PO 明细、预算授予都丢进去；团队 Excel 放根目录。打开看板自动扫描导入，重复的文件自动跳过。',
       dirHandle ? smallBtn('dataset:scan', datasetPerm === 'granted' ? '扫描数据集' : '授权并扫描数据集', datasetPerm === 'granted' ? '' : 'primary', ' title="有新文件没自动导进来时点它"') + smallBtn('dataset:set', '更换文件夹') : smallBtn('dataset:set', '设置数据集文件夹', 'primary')) +
@@ -4985,7 +5047,7 @@ async function handleAction(action, el, e) {
     const want = +(el.dataset.y || 0);   // 从数据管理里点的是「开启下一年度」：先切过去
     if (want >= 2000 && want <= 2100 && want !== curYear()) { state.meta.year = want; if (!state.years[want]) state.years[want] = defaultYearParams(); }
     const Y = curYear();
-    const from = (state.plans.some(p => p.year === Y - 1) || (state.poDataByYear || {})[Y - 1] || state.execSnaps.some(s => inYear(s.date, Y - 1))) ? Y - 1 : (state.plans.length ? Math.max(...state.plans.map(p => p.year)) : null);
+    const from = (state.plans.some(p => p.year === Y - 1) || (state.poDataByYear || {})[Y - 1] || state.execSnaps.some(s => snapYear(s) === String(Y - 1))) ? Y - 1 : (state.plans.length ? Math.max(...state.plans.map(p => p.year)) : null);
     if (from == null) { warn('没有可复制的上一年数据，请直接录入规划'); return; }
     if (state.plans.some(p => p.year === Y)) { warn(Y + ' 年已有规划，无需开启'); return; }
     if (!confirm('开启 ' + Y + ' 年度：复制 ' + from + ' 年的规划（挂在哪个 IT 预算项沿用、金额可再调）与年度参数（团队配置共用），确认？')) return;
