@@ -278,6 +278,7 @@ async function scanDataset(manual, force) {
   datasetPerm = 'granted';
   const files = [];
   try { await walkDir(dirHandle, files); } catch (e) { if (manual) warn('读取文件夹失败：' + e.message); return false; }
+  datasetProjects = Array.from(new Set(files.map(it => it.project).filter(Boolean)));   // 现在有的项目文件夹名（项目文件夹改名时要判断旧文件夹还在不在）
   let known = {};
   try { known = JSON.parse(localStorage.getItem('budgetDash.dataset') || '{}'); } catch (e) { }
   const sigOf = it => (it.year ? it.year + '::' : '') + it.project + '|' + it.file.name + '|' + it.file.size + '|' + it.file.lastModified;   // 含所在文件夹（在年份文件夹里的还带年份）：挪动过 = 新文件；老放法的签名不变，不会因此全部重读
@@ -358,6 +359,7 @@ function knownProjects() {
 function importParsed(items) {
   const Y = curYear(), YS = String(Y);
   const parts = [];
+  const notes = [];   // 导入提醒（放错文件夹、缺项目、项目改名没并上等）
   const poFiles = [], execFiles = [], teamFiles = [], grantFiles = [];
   // 变化识别用：导入前的样子——只看顶栏选中的这一年（「相比上次导入」是同一年度里前后比，两年的数据不混着比）
   const poPrev = (state.poDataByYear || {})[Y];
@@ -414,6 +416,14 @@ function importParsed(items) {
     team.tNotes.forEach(n => parts.push('ℹ️ ' + n));
     kinds.push('team');
   }
+  // 项目文件夹改了名（和已有的项目名只差一个带年份的尾缀）：先把旧名字的数据并到现在的文件夹名下，再往下存——不会翻倍
+  const incRows = {}, incPo = {};
+  execFiles.forEach(x => { (incRows[x.project] = incRows[x.project] || []).push(x.rows); });
+  poFiles.forEach(f => { const o = incPo[f.project] = incPo[f.project] || {}; (o[f.year] = o[f.year] || new Set()); f.r.rows.forEach(r => o[f.year].add(r.poNo)); });
+  const rg = projectRenames(Array.from(new Set([].concat(execFiles.map(x => x.project), poFiles.map(f => f.project), grantFiles.map(f => f.project)).filter(Boolean))),
+    n => (incRows[n] || [])[0] || latestRowsInState(n), n => incPo[n] || poNosByYearInState(n));
+  rg.merges.forEach(g => { if (mergeProjectInto(g.from, g.to)) parts.push('🔗 项目文件夹改名了：「' + g.from + '」→「' + g.to + '」，旧名字下的数据已并过来'); });
+  rg.skipped.forEach(g => notes.push({ text: '「' + g.from + '」和「' + g.to + '」名字只差一个带年份的尾缀，但预算来源、PO 编号对不上，没有合并——它们要是其实是同一个项目，先导出一份备份再告诉我', year: YS }));
   // 预算授予流水：每个项目文件夹取最新的一份；按年存——年份文件夹 > 文件里「年度」列出现最多的那一年 > 文件名里的年度 > 当前选中的年度
   const gYear = f => f.gy || (f.gy = String(f.year || grantYearOf(f.rows) || f.yearName || Y));
   const gBy = {};   // 按「年度 + 项目文件夹」各取最新的一份：两年的授予流水互不覆盖
@@ -459,7 +469,6 @@ function importParsed(items) {
     touch('po');
     kinds.push('po');
   }
-  const notes = [];
   if (execFiles.length) {
     // 执行表归哪一年：年份文件夹 > 文件名里的年度 > 同一批里同一个项目的 PO 明细认出的年度 > 文件日期。同一日期、不同年度的是两份快照
     execFiles.forEach(x => {
@@ -523,6 +532,97 @@ function learnProjectAlias(rows, project) {
   state.projAlias[top] = project;
   const code = (rows.find(r => r.itProject === top && r.itProjectCode) || {}).itProjectCode;
   if (code) state.projAlias[code] = project;
+}
+/* ---- 项目文件夹改名（用户 2026-12-18：「我的文件夹，把项目后面的尾缀给去掉了（之前是还有 -2026年交付项目，现在没有了），然后我重新导入了一次 26 年的数据，
+   现在造成 26 年数据翻倍了……因为我的项目就是这两个，不会变，但是每年会把尾缀这里改一下年份」）。
+   系统里「项目标识 = 数据集子文件夹名」：改了名，旧名字下的快照、PO 明细、授予流水、规划里的所属项目都还在，新名字又被当成一个新项目，重新导入一次就翻倍
+   （PO 明细归属项目时还先看平台「IT项目名称」的别名，别名是按旧文件夹名学的，新旧两份都会算到一起）。现在两种情况都自动并到一起，不用点任何东西：
+     · 导入时：这一批文件所在的项目文件夹，要是和已有的某个项目名只差一个带年份的尾缀（一个是另一个的开头），先把这个项目的旧数据改到现在的文件夹名下，再往下存——
+       同一份快照、同一个项目的 PO 明细直接覆盖，不会翻倍；
+     · 打开看板时：旧版本下已经翻倍了的（两个名字都在），把旧名字的并到现在这个文件夹名下。同一份里两个都有的留现在的，只有旧名字的（更早的快照）直接改姓。
+   并之前先对一下预算来源的编码、同一年的 PO 编号，对不上大半的不并（那其实是两个项目），留一条导入提醒。名字对不上、但同一份快照里两个名字的数一模一样的，
+   也是重新导入出来的重复，照样并。文件夹名以后不带年份尾缀就不用再管这件事；平台上的项目名带着年份尾缀没关系（只用来显示） ---- */
+let datasetProjects = null;   // 数据集文件夹里现在有的项目文件夹名（扫描时记下）
+const YEAR_IN_TAIL = /20\d{2}/;
+const renamedPair = (a, b) => !!a && !!b && a !== b && ((a.startsWith(b) && YEAR_IN_TAIL.test(a.slice(b.length))) || (b.startsWith(a) && YEAR_IN_TAIL.test(b.slice(a.length))));
+function projectNamesInState() {
+  const s = new Set(Object.keys(state.projPrints || {}));
+  (state.execSnaps || []).forEach(x => Object.keys(x.byProject || {}).forEach(p => s.add(p)));
+  Object.values(state.poDataByYear || {}).forEach(d => (d.rows || []).forEach(r => { if (r.proj) s.add(r.proj); }));
+  Object.values((state.grantData || {}).byYear || {}).forEach(g => Object.keys(g).forEach(p => s.add(p)));
+  return Array.from(s).filter(Boolean).sort();
+}
+const latestRowsInState = name => { const list = state.execSnaps || []; for (let i = list.length - 1; i >= 0; i--) { const r = (list[i].byProject || {})[name]; if (r) return r; } return null; };
+const poNosByYearInState = name => { const o = {}; Object.entries(state.poDataByYear || {}).forEach(([y, d]) => { const st = new Set((d.rows || []).filter(r => r.proj === name).map(r => r.poNo)); if (st.size) o[y] = st; }); return o; };
+const jac = (a, b) => { if (!a.size || !b.size) return null; let n = 0; a.forEach(x => { if (b.has(x)) n++; }); return n / (a.size + b.size - n); };
+function sameProjectOk(from, to, rowsOf, poOf) {   // 是不是同一个项目：预算来源的编码、同一年里的 PO 编号能对上大半
+  const j1 = jac(new Set(Object.keys(rowsOf(from) || {})), new Set(Object.keys(rowsOf(to) || {})));
+  if (j1 != null && j1 < 0.5) return false;
+  const A = poOf(from), B = poOf(to);
+  for (const y of Object.keys(A)) { if (!B[y] || A[y].size < 3 || B[y].size < 3) continue; if (jac(A[y], B[y]) < 0.5) return false; }
+  return true;
+}
+// 把项目 from 并进 to（to = 现在的文件夹名）。返回有没有改动
+function mergeProjectInto(from, to) {
+  let changed = false, poChanged = false;
+  (state.execSnaps || []).forEach(sn => {   // 执行表快照：两个都有的留 to；只有 from 的改名
+    const bp = sn.byProject || {};
+    if (!Object.prototype.hasOwnProperty.call(bp, from)) return;
+    const rows = bp[from]; delete bp[from];
+    if (!bp[to]) bp[to] = rows;
+    changed = true;
+  });
+  if (changed) rebuildMergedRows(null);
+  Object.values(state.poDataByYear || {}).forEach(d => {   // PO 明细：这一年里已经有 to 的，from 的那份是重复，去掉；否则改姓
+    const rows = d.rows || [], hasTo = rows.some(r => r.proj === to);
+    d.rows = rows.filter(r => { if (r.proj !== from) return true; poChanged = true; if (hasTo) return false; r.proj = to; return true; });
+    (d.history || []).forEach(h => {   // 历史留档同理：这一份里已经有 to 的，from 的是翻倍时记下的重复
+      if (!h || !Array.isArray(h.rows)) return;
+      const hTo = h.rows.some(r => r.proj === to);
+      h.rows = h.rows.filter(r => { if (r.proj !== from) return true; if (hTo) { poChanged = true; return false; } r.proj = to; return true; });
+    });
+  });
+  const gd = state.grantData || {}, by = gd.byYear || {};
+  Object.keys(by).forEach(y => { const g = by[y]; if (!g || !Object.prototype.hasOwnProperty.call(g, from)) return; changed = true; if (!g[to]) g[to] = g[from]; delete g[from]; });
+  if (gd.byProject && Object.prototype.hasOwnProperty.call(gd.byProject, from)) { changed = true; if (!gd.byProject[to]) gd.byProject[to] = gd.byProject[from]; delete gd.byProject[from]; }
+  const P = state.projPrints = state.projPrints || {};
+  if (P[from]) { changed = true; if (!P[to]) P[to] = P[from]; delete P[from]; }
+  const al = state.projAlias || {};
+  Object.keys(al).forEach(k => { if (al[k] === from) { al[k] = to; changed = true; } });
+  Object.values(state.years || {}).forEach(yp => {
+    Object.keys(yp.odAnchor || {}).forEach(mo => { if (yp.odAnchor[mo] === from) { yp.odAnchor[mo] = to; changed = true; } });
+    (yp.early || []).forEach(r => { if (r.proj === from) { r.proj = to; changed = true; } });
+  });
+  (state.plans || []).forEach(p => {   // 规划的「所属花钱项目」可能是逗号隔开的几个，只换其中同名的那一个
+    const seg = String(p.planProject || '').split(/([,，])/);
+    if (seg.some(x => x.trim() === from)) { p.planProject = seg.map(x => x.trim() === from ? x.replace(from, to) : x).join(''); changed = true; }
+  });
+  return changed || poChanged;
+}
+// 要并的几对。liveNames：现在的文件夹名（导入时 = 这一批文件所在的项目文件夹；打开看板时 = 数据集里现在有的文件夹）——两个名字里留它
+function projectRenames(liveNames, rowsOf, poOf) {
+  const all = Array.from(new Set([].concat(liveNames || [], datasetProjects || [], projectNamesInState()))), out = [], skipped = [];
+  const live = new Set([].concat(liveNames || [], datasetProjects || []));
+  const dupRows = (a, b) => (state.execSnaps || []).some(sn => { const bp = sn.byProject || {}; return bp[a] && bp[b] && JSON.stringify(bp[a]) === JSON.stringify(bp[b]); });
+  for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
+    const a = all[i], b = all[j];
+    const byName = renamedPair(a, b), byRows = !byName && dupRows(a, b);
+    if (!byName && !byRows) continue;
+    if (out.some(r => [a, b].some(x => x === r.from || x === r.to))) continue;
+    const to = live.has(a) && !live.has(b) ? a : live.has(b) && !live.has(a) ? b : a.length <= b.length ? a : b, from = to === a ? b : a;
+    if (byRows || sameProjectOk(from, to, rowsOf, poOf)) out.push({ from, to });
+    else skipped.push({ from, to });
+  }
+  return { merges: out, skipped };
+}
+// 打开看板时：旧版本下已经翻倍了的并回来。并之前把原样存一份自动备份（数据管理里可以恢复）
+function repairRenamedProjects() {
+  const r = projectRenames([], latestRowsInState, poNosByYearInState);
+  if (!r.merges.length && !r.skipped.length) return [];
+  if (r.merges.length) { try { const t = new Date(); localStorage.setItem('budgetDash.autobak', JSON.stringify({ t: todayStr() + ' ' + t.toTimeString().slice(0, 5), data: state })); } catch (e) { } }
+  r.merges.forEach(g => mergeProjectInto(g.from, g.to));
+  r.skipped.forEach(g => { state.importNotes = (state.importNotes || []).concat([{ date: todayStr(), text: '「' + g.from + '」和「' + g.to + '」名字只差一个带年份的尾缀，但预算来源、PO 编号对不上，没有合并——它们要是其实是同一个项目，先导出一份备份再告诉我', year: '' }]); });
+  return r.merges;
 }
 // 快照的合并视图 = 各花钱项目各自最新数据的合计（某次只导了一个项目，另一个沿用上一次）；旧版合并快照原样保留
 // dates：本次导入涉及的快照日期——只对这些快照出提醒（历史快照重建但不重复提醒）
@@ -4767,6 +4867,11 @@ function renderAll() {
         const b = $('#quickLoadBtn'); if (b) b.style.display = '';
       }
     }
+  } catch (e) { }
+  // 数据都载入之后：项目文件夹改了名、旧版本下重新导入过、数据已经翻倍的，并到一起（见 repairRenamedProjects）
+  try {
+    const rg = repairRenamedProjects();
+    if (rg.length) { save(); notify('项目文件夹改名了，已经并到一起：' + rg.map(x => '「' + x.from + '」→「' + x.to + '」').join('、') + '。重复的那份已去掉，数字恢复了。'); }
   } catch (e) { }
   // 数据都载入之后：把去年 12 月「下 1 月 PO」的安排带进新年的「去年提前花的」（用户没动过的话，见 syncEarly）
   try { if (syncEarly()) save(); } catch (e) { }
