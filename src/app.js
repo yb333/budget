@@ -3566,10 +3566,11 @@ function renderNow() {
         ? '<div class="muted" style="margin-bottom:12px">开启新年：复制上年规划和参数（挂在哪个 IT 预算项沿用，金额再改成新年的），然后正常导入新年平台数据。</div>' +
           '<div class="btn-row" style="justify-content:center"><button class="btn primary" data-action="year:start">🚀 开启 ' + Y + ' 年度（复制上年）</button>' +
           '<button class="btn" data-action="data:demo">加载示例数据</button></div>'
-        : '<div class="muted" style="margin-bottom:12px">四步开始：① 数据管理 → 录入年初规划（名称 + 万美金）② 平台导出文件放进数据集文件夹（每个花钱项目一个子文件夹）③ 选一次数据文件（budget.json）④ 回到本页看进展、风险与行动。团队 Excel 放数据集根目录，预测更准。</div>' +
-          '<div class="btn-row" style="justify-content:center"><button class="btn primary" data-action="data:demo">加载示例数据</button>' +
-          '<button class="btn" data-action="goto:data">去录规划</button></div>') + '</div>';
-    sb.innerHTML = hasOtherYear ? '<b>' + Y + ' 年度待开启</b>：历史年度数据已封卷保存，随时可切换回看。' : '<b>开始前</b>：先用示例数据体验，或直接录入你的规划。';
+        : '<div class="muted" style="margin-bottom:12px"><b>换电脑、换浏览器、重装系统</b>：不用重录——数据管理 →「打开已有的数据文件」，选仓库里原来的 <b>budget.json</b>，规划、快照、团队配置都会回来；数据集文件夹重新设置一次就行。</div>' +
+          '<div class="muted" style="margin-bottom:12px">全新的环境，四步开始：① 数据管理 → 录入年初规划（名称 + 万美金）② 平台导出文件放进数据集文件夹（每个花钱项目一个子文件夹）③ 数据管理 → 新建数据文件（budget.json）④ 回到本页看进展、风险与行动。团队 Excel 放数据集根目录，预测更准。</div>' +
+          '<div class="btn-row" style="justify-content:center"><button class="btn primary" data-action="data:openFile">📂 打开已有的 budget.json</button>' +
+          '<button class="btn" data-action="goto:data">去录规划 / 新建数据文件</button><button class="btn" data-action="data:demo">加载示例数据</button></div>') + '</div>';
+    sb.innerHTML = hasOtherYear ? '<b>' + Y + ' 年度待开启</b>：历史年度数据已封卷保存，随时可切换回看。' : '<b>开始前</b>：换电脑了就打开原来的 budget.json（规划、快照都在里面）；全新的环境先用示例数据体验，或直接录入你的规划。';
     sb.style.display = ''; tabNow.classList.add('no-data');
   } else { ob.innerHTML = ''; sb.innerHTML = ''; sb.style.display = 'none'; tabNow.classList.remove('no-data'); }
   const d = c.poDecision;
@@ -4069,10 +4070,10 @@ function renderData() {
     : '';
   $('#dataMgmt').innerHTML =
     row('💾', fileHandle ? (fileConnected ? 'ok' : 'warn') : (recentHandle ? 'warn' : 'none'), '数据文件 budget.json',
-      fileHandle ? (fileConnected ? '已连接，每次改动自动写入' : '未连接——数据暂存浏览器缓存，不丢') : (recentHandle ? '未连接——浏览器重启后要重新授权；数据暂存浏览器缓存，不丢。点「重新连接」就行，不用再选文件' : '还没设置'),
+      fileHandle ? (fileConnected ? '已连接，每次改动自动写入' : '未连接——数据暂存浏览器缓存，不丢') : (recentHandle ? '未连接——浏览器重启后要重新授权；数据暂存浏览器缓存，不丢。点「重新连接」就行，不用再选文件' : '还没连：<b>换电脑、换浏览器</b>就打开原来的 budget.json，规划、快照都会回来；全新的环境才新建'),
       '主数据存在仓库的 data/budget.json，随 git 走，清浏览器也不丢；浏览器里只是缓存。换电脑、换浏览器时 pull 后打开同一个文件即可。',
       fileHandle ? smallBtn('data:saveFile', fileConnected ? '立即写入一次' : '重新连接')
-        : (recentHandle ? smallBtn('data:saveFile', '重新连接', 'primary') + smallBtn('data:openFile', '换一个文件', 'ghost', ' title="仓库挪了位置、文件改了名，或想换成别的数据文件时用"') : smallBtn('data:saveFile', '选择数据文件', 'primary'))) +
+        : (recentHandle ? smallBtn('data:saveFile', '重新连接', 'primary') + smallBtn('data:openFile', '换一个文件', 'ghost', ' title="仓库挪了位置、文件改了名，或想换成别的数据文件时用"') : smallBtn('data:openFile', '打开已有的数据文件', 'primary', ' title="换电脑、换浏览器：选仓库里原来的 budget.json，规划、快照都会回来"') + smallBtn('data:saveFile', '新建数据文件', 'ghost', ' title="全新的环境、还没有 budget.json 时用"'))) +
     row('📁', dirHandle ? (datasetPerm === 'granted' ? 'ok' : 'warn') : 'none', '数据集文件夹',
       dirHandle ? (datasetPerm === 'granted' ? '已连接' + (c.projects.length ? '：<b>' + c.projects.map(esc).join('、') + '</b>' : '') + (((state.lastImportByYear || {})[Y]) || (state.lastImportAt && inYear(state.lastImportAt, Y) ? state.lastImportAt : '') ? '，上次导入 ' + esc((state.lastImportByYear || {})[Y] || state.lastImportAt) : '')
         : '<span class="bad">要重新授权</span>——浏览器没有这个文件夹的读取权限，打开时的自动扫描被跳过了；点右边的「授权并扫描数据集」') : '还没设置',
@@ -4409,6 +4410,17 @@ async function reconnectDataFile() {
   const b = $('#quickLoadBtn'); if (b) b.style.display = 'none';
   renderBanner();
 }
+// 「另存为」选中的文件里有没有东西：'' = 空文件（可以写）；'dash' = 看板的数据文件；'other' = 别的内容
+async function peekPickedFile(h) {
+  try {
+    const f = await h.getFile();
+    if (!f || !f.size) return '';
+    let o = null;
+    try { o = JSON.parse(await f.text()); } catch (e) { return 'other'; }
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return 'other';
+    return (Array.isArray(o.plans) || Array.isArray(o.execSnaps) || (o.poDataByYear && typeof o.poDataByYear === 'object')) ? 'dash' : 'other';
+  } catch (e) { return 'other'; }
+}
 async function saveToDataFile() {
   if (!window.showSaveFilePicker) {
     const blob = new Blob([JSON.stringify({ type: 'budget-dash-full', ...state }, null, 2)], { type: 'application/json' });
@@ -4421,10 +4433,23 @@ async function saveToDataFile() {
     if (!fileHandle && recentHandle && recentHandle.requestPermission) return reconnectDataFile();   // 记得上次的文件：只要回授权，不再弹「另存为」
     if (fileHandle && !fileConnected) return reconnectDataFile();   // 授权过期了
     if (!fileHandle) {
-      fileHandle = await window.showSaveFilePicker({
+      const h = await window.showSaveFilePicker({
         suggestedName: 'budget.json',
         types: [{ description: '预算看板数据（JSON）', accept: { 'application/json': ['.json'] } }]
       });
+      // 选中的文件里已经有东西：绝不用看板现在的数据直接盖上去。
+      // 用户 2026-12-26：「换了电脑，把项目以及数据集、json 文件都迁移了，但是我之前配置的规划、快照等等都没有了」——
+      // 换电脑后看板是空的，按当时的提示点「选择数据文件」、选中迁移过来的 budget.json，这里就把空数据写了进去。
+      // 现在里面是看板的数据 → 问一下，默认改成「读入它」；是别的内容 → 不动它
+      const inFile = await peekPickedFile(h);
+      if (inFile === 'dash') {
+        if (confirm('「' + (h.name || 'budget.json') + '」里已经有看板的数据。\n\n确定 = 把它读进来看板（规划、快照都会回来；不会改动这个文件）\n取消 = 什么都不做')) {
+          try { await loadFromHandle(h, false); renderAll(); } catch (e) { warn('载入失败：' + e.message); }
+        }
+        return;
+      }
+      if (inFile) return warn('「' + (h.name || 'budget.json') + '」里是别的内容，没有覆盖它——换一个文件名');
+      fileHandle = h;
       try { await idbSet('fh', fileHandle); } catch (e) { }
       recentHandle = fileHandle;
     }
