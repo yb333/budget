@@ -1204,6 +1204,88 @@ function syncEarly() {
   if (!e.length || JSON.stringify(e) === JSON.stringify(yp.early || [])) return false;
   yp.early = e; yp.earlyAuto = true; return true;
 }
+/* ---- 1 月的钱够不够（年度还没开始时，首页「下 PO」那张卡）。用户 2026-12-28：「我在 26 年下发的 27 年的 1 月的 po，那我这时候，要关注的是，我现在 27 年有多少钱
+   （已经有部份预算授予了），已经下了 1 月的 po（可能钱不够，半个月就花完了），能够支撑多久，到能够覆盖下个月，还有多少缺口」。
+   1 月的 PO = 去年 12 月下旬用去年的结余下的、费用起始时间在 1 月的 PO。它在去年的台账里，也可能在今年的台账里（交接期两边都可能导进来）：两边都找，按 PO 编号去重。
+   能撑到几号 = 从 1 月第一个工作日算起，每个工作日花「团队 1 月的消耗 ÷ 工作日」（消耗 =（日额 × 工作日 + 上线周加班）× 出勤，和「新年测算」里的 1 月是同一个数），钱够到最后一天是几号；
+   缺口 = 团队 1 月的消耗 − 1 月 PO（到 2 月的 PO 生效前）。只报事实，下多少由用户定 ---- */
+// 某年某月的工作日是哪几天（规则和 calc 里数工作日的一样：有官方放假安排的按它（含调休上班），否则周中 − 节假日）
+function workDatesOf(yy, mo) {
+  const p2 = v => String(v).padStart(2, '0'), exact = HOLIDAYS[yy], out = [];
+  const off = exact ? new Set(exact.off.filter(x => +x.slice(0, 2) === mo)) : estHolidaySet(yy);
+  const work = exact ? new Set(exact.work.filter(x => +x.slice(0, 2) === mo)) : null;
+  for (let d = new Date(yy, mo - 1, 1); d.getMonth() === mo - 1; d.setDate(d.getDate() + 1)) {
+    const key = p2(mo) + '-' + p2(d.getDate()), w = d.getDay();
+    if ((w >= 1 && w <= 5 && !off.has(key)) || (work && work.has(key))) out.push(d.getDate());
+  }
+  return out;
+}
+function janRunway(c) {
+  const Y = curYear(), yp = yearParams(Y);
+  const need = (c.yearCost && c.yearCost.po[0]) || 0, wd = c.workdays(1);   // 团队 1 月的消耗、1 月的工作日数（没有团队配置时是 0）
+  const exP = new Set((yp.excludedPos || []).map(k => String(k).split('|')[0])), exC = yp.excluded || [];
+  const seen = {}, list = [];
+  [Y, Y - 1].forEach(yy => {
+    const pd = (state.poDataByYear || {})[yy];
+    if (!pd || !pd.rows) return;
+    pd.rows.forEach(r => {
+      if (!r || !r.poNo || seen[r.poNo] || String(r.startDate || '').slice(0, 7) !== Y + '-01') return;
+      if (r.status !== 'OPEN' || exP.has(r.poNo) || exC.indexOf(r.budgetCode) >= 0) return;
+      seen[r.poNo] = 1;
+      list.push({ poNo: r.poNo, name: r.resName || '', amount: +(r.amount || 0), exec: sum(Object.entries(r.months || {}), ([mm, v]) => +mm < (pd.asOf || 13) ? +v : 0) });
+    });
+  });
+  const issued = sum(list, x => Math.max(x.amount - x.exec, 0));
+  const dates = workDatesOf(Y, 1), daily = wd > 0 ? need / wd : 0;   // 日均：把上线周加班摊进每个工作日
+  let until = null, gap = 0;   /* until：{ full } 钱够到月底；{ last, from, days } 钱够到几号（last = 最后一个够的一天，from = 开始不够的那天，days = 到月底还有几个工作日） */
+  if (need > 0 && daily > 0 && issued > 500) {
+    if (issued >= need - 500) until = { full: true };
+    else {
+      const n = Math.floor(issued / daily), i = Math.min(n, dates.length - 1);
+      until = { full: false, last: n >= 1 ? dates[n - 1] : null, from: dates[i], days: dates.length - n };
+      gap = need - issued;
+    }
+  }
+  /* 27 年的钱：到账 = 平台的可用预算（往年结转 + 本年度授予，不含去年提前花的）；账户还有 = 平台的剩余（负的抬到 0，和「可支配」是同一个数）；按花钱项目分开 */
+  let granted = 0, remain = 0;
+  const byProj = {};
+  if (c.snap) c.codes.forEach(code => {
+    const x = c.per[code];
+    if (!x) return;
+    granted += x.avail - x.early; remain += x.remain;
+    Object.keys(x.byProj || {}).forEach(p => {
+      const w = x.byProj[p], o = byProj[p] = byProj[p] || { granted: 0, remain: 0 };
+      o.granted += (w.itwAvail - c.earlyOf(code, p)) + w.odAvail; o.remain += w.itwRemain + w.odRemain;
+    });
+  });
+  const hasPoData = [Y, Y - 1].some(yy => (((state.poDataByYear || {})[yy] || {}).rows || []).length > 0);
+  return { Y, need, wd, daily, list, issued, until, gap, granted, remain, byProj, hasSnap: !!c.snap, hasPoData };
+}
+function janRunwayHtml(R, c) {
+  const issued = R.issued > 500, canCalc = R.need > 0 && R.daily > 0, U = R.until;
+  const pos = R.list.slice(0, 3).map(x => esc(x.poNo) + ' ' + fmtCny(Math.max(x.amount - x.exec, 0))).join('、') + (R.list.length > 3 ? ' 等' : '');
+  const projTxt = c.hasProj ? Object.keys(R.byProj).sort().map(p => esc(p) + ' ' + fmtCny(R.byProj[p].remain)).join('、') : '';
+  const cash = tileK(R.Y + ' 年账户还有', R.hasSnap ? fmtCny(R.remain) : '—',
+    (R.hasSnap ? '到账（平台可用预算）<b>' + fmtCny(R.granted) + '</b>' + (projTxt ? '<br>账户还有：' + projTxt : '') : '还没有 ' + R.Y + ' 年的执行表——导入后按实际到账算'));
+  const po = tileK('1 月 PO 已下', issued ? fmtCny(R.issued) : (R.hasPoData ? '还没下' : '—'),
+    (issued ? R.list.length + ' 张：' + pos + (canCalc ? '　｜　团队 1 月需要 <b>' + fmtCny(R.need) + '</b>' : '')
+      : (R.hasPoData ? '去年 12 月下旬用去年的结余下；导入 PO 明细后这里算能撑到几号' : '还没有 PO 明细')));
+  let run = tileK('能撑到', '—', !issued ? '1 月 PO 下了才算得出来' : '没有团队配置，算不出 1 月需要多少');
+  let gap = tileK('到 2 月还差', '—', !issued ? '1 月 PO 下了才算得出来' : '没有团队配置，算不出 1 月需要多少');
+  if (issued && canCalc && U) {
+    if (U.full) {
+      run = tileK('能撑到', '✓ 够到月底', '团队 1 月需要 <b>' + fmtCny(R.need) + '</b>（' + R.wd + ' 个工作日，日均 ' + fmtCny(R.daily) + '）', 'c-green');
+      gap = tileK('到 2 月还差', '✓ 不缺', '1 月 PO ' + fmtCny(R.issued) + '，团队 1 月需要 ' + fmtCny(R.need), 'c-green');
+    } else {
+      run = tileK('能撑到', U.last ? '1 月 ' + U.last + ' 日' : '1 月 ' + U.from + ' 日起就不够',
+        '1 月 ' + U.from + ' 日开始不够，到月底还有 <b>' + U.days + '</b> 个工作日；团队 1 月需要 <b>' + fmtCny(R.need) + '</b>（' + R.wd + ' 个工作日，按日均 ' + fmtCny(R.daily) + '，上线周加班摊在里面）',
+        U.days * R.daily > R.need * 0.25 ? 'c-red' : 'c-amber');
+      gap = tileK('到 2 月还差', fmtCny(R.gap), '到 2 月的 PO 生效前：团队 1 月需要 ' + fmtCny(R.need) + ' − 1 月 PO ' + fmtCny(R.issued) + '；1 月没有 OD 扣减，团队的钱只能走 PO', 'c-red');
+    }
+  }
+  return '<div class="kpi-grid" style="margin-top:6px">' + cash + po + run + gap + '</div>' +
+    '<div class="muted" style="margin-top:6px">1 月的 PO 按 PO 明细里「费用起始时间」在 1 月的 PO 认（去年、今年的台账都找）；撑到几号是按团队 1 月的日均消耗估的，实际看当月的排班。</div>';
+}
 // 决策设置里「去年提前花的」那张小表（见 earlyRows 上面的说明）
 function earlyHtml(c, Y) {
   const all = (state.years[Y] || {}).early || [], rows = earlyRows(Y);
@@ -3255,7 +3337,13 @@ function buildAgenda(c, d, m) {
 const tileK = (label, val, note, cls) => '<div class="kpi"><div class="kpi-label">' + label + '</div><div class="kpi-value ' + (cls || '') + '">' + val + '</div><div class="kpi-sub">' + note + '</div></div>';
 function renderOps(c, d, m, ag) {
   // 返回各块的 HTML，由 renderNow 按卡片组装（v1.20：一张卡片只讲一件事）。没有推演结果（没有平台数据）返回 null
-  if (!d) { $('#poHomeSub').textContent = ''; $('#poBox').innerHTML = '<div class="empty">' + (c.curM > 12 ? '本年度已结束，没有待下的 PO。' : '导入执行表和 PO 明细后，这里给出下 PO 的金额和比例。') + '</div>'; return null; }
+  if (!d) {
+    // 年度还没开始：这张卡讲「1 月的钱够不够」（27 年账户还有多少、1 月 PO 下了多少、撑到几号、到 2 月还差多少），见 janRunway
+    const pre = c.curM === 0 && c.plansY.length ? janRunway(c) : null;
+    $('#poHomeSub').textContent = pre ? c.Y + ' 年还没开始 · 1 月的钱够不够' + (c.snap ? ' · 数据截至 ' + c.snap.date : '') : '';
+    $('#poBox').innerHTML = pre ? janRunwayHtml(pre, c) : '<div class="empty">' + (c.curM > 12 ? '本年度已结束，没有待下的 PO。' : '导入执行表和 PO 明细后，这里给出下 PO 的金额和比例。') + '</div>';
+    return null;
+  }
   const P = d.po, J = d.jan, O = d.od, I = d.inflight;
   $('#poHomeSub').textContent = (d.isDec ? '12 月下旬下 1 月 PO' : P ? (P.issued > 0.5 ? P.nextM + ' 月 PO 已下 ' + fmtCny(P.issued) : '为 ' + P.nextM + ' 月 PO（' + P.wd + ' 个工作日）') : '') + (c.snap ? ' · 数据截至 ' + c.snap.date : '');
   const rowBy = {}; d.rows.forEach(r => { if (r.code) rowBy[r.code] = r; });
