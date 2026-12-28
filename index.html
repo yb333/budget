@@ -1187,8 +1187,10 @@ function defaultYearParams() {
 function carryEarly(from) {
   if (!(from >= 2000)) return [];
   const y0 = state.meta.year; state.meta.year = from;
-  try { const pd = calc().poDecision, al = (pd && pd.jan && Array.isArray(pd.jan.alloc)) ? pd.jan.alloc : [];
-    return al.filter(x => x && x.code && x.amt > 500).map(x => ({ code: x.code, proj: x.proj || '', amt: Math.round(x.amt) })); }
+  try { const pd = calc().poDecision, J = pd && pd.jan;
+    // 1 月的 PO 已经下了（去年的台账里认出明年的 PO）：按实际下的那张拆到各预算项的钱带过来；还没下才按「下 1 月 PO」的安排
+    const src = J && Array.isArray(J.issuedRows) && J.issuedRows.length ? J.issuedRows : (J && Array.isArray(J.alloc) ? J.alloc : []);
+    return src.filter(x => x && x.code && x.amt > 500).map(x => ({ code: x.code, proj: x.proj || '', amt: Math.round(x.amt) })); }
   catch (e) { return []; }
   finally { state.meta.year = y0; }
 }
@@ -2082,6 +2084,49 @@ function calc() {
   const planCnyTotal = sum(plansY.filter(p => !p.dead), p => wusdOf(p) * 10000 * fx);
   let itwExec = 0, odExec = 0, availTotal = 0, itwFc = 0, remainTotal = 0, odRemainTotal = 0;
   const per = {};
+  /* ---- 明年的 PO（用今年的钱、提前下的明年 1 月那张）。用户 2026-12-28：「26 年下的 27 年的 po，这个钱会在 27 年的执行有数……在 26 年的账户上，这笔钱（由于没有花在 26 年，
+     账户上就会一直剩余）还在，到了 27 年才会和 27 年去做抵扣」；下了以后 26 年执行表的「剩余」没有减它（用户确认「没减」）。所以：
+       ① 它的钱不会回到今年：不算「验收后返还」，不进「催验收」和「往月未关闭」；
+       ② 平台没从今年的剩余里扣它：看板把它从对应钱包的可支配里拿掉（它已经用在明年的 1 月上）；
+       ③ 12 月「下 1 月 PO」的卡写「已下」，不再建议下多少；需要减已下，只报事实（下多少由用户定）。
+     今年、明年的台账里都找（交接期两边都可能导进来），按 PO 编号去重。各钱包出多少按月度金额拆：今年的台账里有的话用它，没有就用明年台账里同一张 PO 的金额；
+     都没有就拆不开——这种先不扣，列出来提醒（poNx.noSplit） ---- */
+  const nxByPo = {};
+  [Y, Y + 1].forEach(yy => {
+    const pd = poOf(yy);
+    if (!pd || !pd.rows) return;
+    const asY = pd.asOf || 13;
+    pd.rows.forEach(r => {
+      if (!r || r.status !== 'OPEN' || +String(r.startDate || '').slice(0, 4) !== Y + 1) return;
+      if (excl.indexOf(r.budgetCode) >= 0 || specialSet.has(r.budgetCode) || exclPosSet.has(r.poNo)) return;
+      const k = r.budgetCode + '|' + projOfRow(r);
+      const o = nxByPo[r.poNo] = nxByPo[r.poNo] || { poNo: r.poNo, name: r.resName || '', start: r.startDate || '', amount: 0, E: 0, vY: {}, vN: {} };
+      o.amount = Math.max(o.amount, +(r.amount || 0)); o.name = o.name || r.resName || '';
+      Object.entries(r.months || {}).forEach(([mm, v]) => { if (+mm < asY) o.E += +v; });   // 今年已经执行掉的（明年才开始的 PO，正常是 0）
+      const vf = sum(Object.entries(r.months || {}), ([mm, v]) => +mm >= asY ? +v : 0);     // 月度金额里看出来的拆分
+      (yy === Y ? o.vY : o.vN)[k] = ((yy === Y ? o.vY : o.vN)[k] || 0) + vf;
+    });
+  });
+  const nx = {}, nxRows = [], nxList = [], nxNoSplit = [], nxExcess = {};
+  let nxIssued = 0;
+  Object.values(nxByPo).forEach(o => {
+    const commit = o.amount > 0 ? Math.max(0, o.amount - o.E) : sum(Object.values(o.vY), x => x) + sum(Object.values(o.vN), x => x);   // 这张 PO 还没执行、已经用在明年上的钱
+    if (commit <= 500) return;
+    nxIssued += commit;
+    nxList.push({ poNo: o.poNo, name: o.name, start: o.start || '', amt: commit });
+    let v = null;
+    if (sum(Object.values(o.vY), x => x) >= commit - 500) v = Object.assign({}, o.vY);        // 今年的台账里有月度金额：按它拆
+    else if (sum(Object.values(o.vN), x => x) > 500) v = Object.assign({}, o.vN);             // 今年没有：用明年台账里同一张 PO 的金额拆
+    if (!v) { nxNoSplit.push({ poNo: o.poNo, name: o.name, amount: commit, start: o.start || '' }); return; }
+    const k0 = Object.keys(v)[0]; v[k0] += commit - sum(Object.values(v), x => x);         // 月度金额没填全的，零头记在第一个钱包（和「服务期只有一个月、还没开始的 PO」按总额认一致）
+    Object.entries(v).forEach(([k, amt]) => {
+      if (!(amt > 0.5)) return;
+      const i1 = k.indexOf('|'), code = k.slice(0, i1), proj = k.slice(i1 + 1);
+      nxRows.push({ poNo: o.poNo, name: o.name, start: o.start || '', code, proj, amt });
+      nx[k] = (nx[k] || 0) + amt;
+    });
+  });
+  const nxDeducted = sum(nxRows, x => x.amt);   // 真正从今年钱包里拿掉的（拆不开的没扣）
   codes.forEach(c => {
     const r = snap.rows[c];
     const p = planOf(c);
@@ -2090,17 +2135,23 @@ function calc() {
     const eC = earlyC(c);
     const av = (r.itw.avail || 0) + (r.od.avail || 0) + eC;          // 到账 = 平台（往年结转 + 本年度授予）＋ 去年提前花的
     const rmP = (r.itw.remain || 0) + (r.od.remain || 0);             // 平台上的剩余
-    const rm = rmP + liftRemain(rmP, eC);                             // 平台把去年提前花的记成负的（有执行、没授予）：负的那部分抵回来
-    itwExec += ie; odExec += oe; availTotal += av; itwFc += (r.itw.fc || 0); remainTotal += rm; odRemainTotal += (r.od.remain || 0);
-    const tgt = (p && p.target != null) ? p.target : m.execRateTarget;
-    // 钱包 = 预算来源 × 花钱项目。旧的合并快照没有项目维度时，余额归入「未区分项目」这一个钱包
+    // 钱包 = 预算来源 × 花钱项目。旧的合并快照没有项目维度时，余额归入「未区分项目」这一个钱包。
+    // 明年的 PO（nx，见上面）：平台没从今年的剩余里扣它，看板把它从对应钱包的可支配里拿掉；钱包里的钱不够扣的（多半是平台其实扣了一部分）只扣到 0，差额记下来提醒
     const byProj = {};
+    let nxSum = 0;
+    const nxTake = (raw, pk) => { const d = nx[c + '|' + pk] || 0, x = Math.max(0, d - Math.max(0, raw)); if (x > 0.5) nxExcess[c + '|' + pk] = (nxExcess[c + '|' + pk] || 0) + x; return d - x; };   // 这个钱包要拿掉多少
     projects.forEach(pk => {
       const o = projLatest[pk].rows[c];
-      if (o) byProj[pk] = { itwRemain: (o.itw.remain || 0) + liftRemain((o.itw.remain || 0) + (o.od.remain || 0), earlyOf(c, pk)), odRemain: o.od.remain || 0, itwAvail: (o.itw.avail || 0) + earlyOf(c, pk), odAvail: o.od.avail || 0 };
+      if (!o) return;
+      const raw = (o.itw.remain || 0) + liftRemain((o.itw.remain || 0) + (o.od.remain || 0), earlyOf(c, pk)), t = nxTake(raw, pk);
+      nxSum += t;
+      byProj[pk] = { itwRemain: raw - t, odRemain: o.od.remain || 0, itwAvail: (o.itw.avail || 0) + earlyOf(c, pk), odAvail: o.od.avail || 0 };
     });
-    if (!hasProj) byProj[''] = { itwRemain: (r.itw.remain || 0) + liftRemain(rmP, eC), odRemain: r.od.remain || 0, itwAvail: (r.itw.avail || 0) + eC, odAvail: r.od.avail || 0 };
-    per[c] = { code: c, name: r.name, plan: p, planCny, itwExec: ie, odExec: oe, exec: ie + oe, avail: av, remain: rm, remainRaw: rmP, early: eC, itwFc: r.itw.fc || 0, itwRemain: (r.itw.remain || 0) + liftRemain(rmP, eC), odRemain: r.od.remain || 0, odAvail: r.od.avail || 0, byProj, execRate: planCny ? (ie + oe) / planCny : null, target: tgt, targetInherit: !(p && p.target != null) };
+    if (!hasProj) { const raw = (r.itw.remain || 0) + liftRemain(rmP, eC), t = nxTake(raw, ''); nxSum += t; byProj[''] = { itwRemain: raw - t, odRemain: r.od.remain || 0, itwAvail: (r.itw.avail || 0) + eC, odAvail: r.od.avail || 0 }; }
+    const rm = rmP + liftRemain(rmP, eC) - nxSum;                  // 可支配（这个预算项）：平台剩余 ＋ 去年提前花的抵回来 − 明年的 PO
+    itwExec += ie; odExec += oe; availTotal += av; itwFc += (r.itw.fc || 0); remainTotal += rm; odRemainTotal += (r.od.remain || 0);
+    const tgt = (p && p.target != null) ? p.target : m.execRateTarget;
+    per[c] = { code: c, name: r.name, plan: p, planCny, itwExec: ie, odExec: oe, exec: ie + oe, avail: av, remain: rm, remainRaw: rmP, early: eC, itwFc: r.itw.fc || 0, itwRemain: (r.itw.remain || 0) + liftRemain(rmP, eC) - nxSum, odRemain: r.od.remain || 0, odAvail: r.od.avail || 0, byProj, execRate: planCny ? (ie + oe) / planCny : null, target: tgt, targetInherit: !(p && p.target != null) };
   });
   const execTotal = itwExec + odExec;
   const execRate = planCnyTotal > 0 ? execTotal / planCnyTotal : null;
@@ -2237,11 +2288,13 @@ function calc() {
     //   B   = 服务期之外的预测：没花掉，验收后返还（往月 PO 的预测全在这一类）
     const own = poOwnMonths(r, asOf);
     if (!own.size) own.add(asOf);   // 费用起始缺失：按当月在执行处理
-    const inf = { own, noStart: !r.startDate, E: 0, cur: 0, fut: 0, futM: {}, B: 0, early: 0, w: 0, frozen: 0, refund: 0, willExec: 0 };
+    const isNx = !!nxByPo[r.poNo] && r.status === 'OPEN' && +String(r.startDate || '').slice(0, 4) === Y + 1;   // 明年的 PO（用今年的钱提前下的）：它的月度金额不算今年的预测、也不算返还
+    const inf = { own, noStart: !r.startDate, E: 0, cur: 0, fut: 0, futM: {}, B: 0, early: 0, nx: 0, w: 0, frozen: 0, refund: 0, willExec: 0 };
     const fo0 = Math.min(...own);   // 服务期的第一个月
     Object.entries(r.months).forEach(([mm, v]) => {
       const mi = +mm;
       if (mi < asOf) { poMonthlyAct[mi] = (poMonthlyAct[mi] || 0) + v; poActByCode[r.budgetCode] = (poActByCode[r.budgetCode] || 0) + v; inf.E += v; }
+      else if (isNx) inf.nx += v;
       else {
         poMonthlyFc[mi] = (poMonthlyFc[mi] || 0) + v;
         if (mi === asOf && own.has(mi)) inf.cur += v;
@@ -2265,7 +2318,8 @@ function calc() {
     g.rows.forEach(r => { info.get(r).own.forEach(mo => ms.add(mo)); });
     g.own = Array.from(ms).sort((a, b) => a - b);
     g.mainM = g.own.length ? g.own[0] : asOf;   // 主月（台账标签、多下率用）
-    g.phase = !g.own.length || g.mainM > asOf ? 'future' : (g.own.indexOf(asOf) >= 0 ? 'cur' : 'past');   // past=往月未关闭 cur=当月在执行 future=已提前下
+    g.nx = !!nxByPo[g.poNo] && g.status === 'OPEN' && +String(g.startDate || '').slice(0, 4) === Y + 1;   // 明年的 PO（用今年的钱提前下的明年 1 月那张）：不算往月未关闭，钱不回今年（见上面「明年的 PO」）
+    g.phase = g.nx ? 'next' : !g.own.length || g.mainM > asOf ? 'future' : (g.own.indexOf(asOf) >= 0 ? 'cur' : 'past');   // past=往月未关闭 cur=当月在执行 future=已提前下 next=明年的 PO
     g.noEnd = g.rows.some(r => r.startDate && !poHasEnd(r));   // 结束时间读不到：服务期是按这张 PO 的月度金额推断的
   });
   // OD 月度历史（执行表快照差值）
@@ -2398,6 +2452,16 @@ function calc() {
     g.cur = sum(g.rows, r => info.get(r).cur);
     g.fut = sum(g.rows, r => info.get(r).fut);
     g.B = sum(g.rows, r => info.get(r).B);
+    if (g.nx) {   // 明年的 PO：钱已经用在明年的 1 月上，不回到今年——不算将执行、不算返还；冻结 = PO 总额 − 已执行，按拆出来的各钱包金额分到各行（见上面「明年的 PO」）
+      const left = nxRows.filter(x => x.poNo === g.poNo).map(x => Object.assign({}, x));
+      g.willExec = 0; g.refund = 0; g.frozen = g.amount > 0 ? Math.max(0, g.amount - g.E) : sum(g.rows, r => info.get(r).nx || 0);
+      g.rows.forEach(r => {
+        const i = info.get(r), hit = left.find(x => x.code === r.budgetCode && x.proj === projOfRow(r) && x.amt > 0);
+        i.willExec = 0; i.refund = 0; i.frozen = hit ? hit.amt : 0; if (hit) hit.amt = 0;
+      });
+      g.detail = g.rows.map(r => { const i = info.get(r); return { code: r.budgetCode, name: per[r.budgetCode] ? per[r.budgetCode].name : (r.budgetCode || '—'), proj: projOfRow(r), E: i.E, cur: i.cur, fut: i.fut, frozen: i.frozen, willExec: i.willExec, refund: i.refund }; });
+      return;
+    }
     // 服务期只有一个月、还没开始的 PO（每月那张）：按 PO 总额认（用户 2026-11-29：总会早几天下，钱可能只填了一部分在月度列里）
     if (g.status === 'OPEN' && g.amount > 0 && g.own.length === 1 && g.own[0] > asOf) {
       const diff = Math.max(0, g.amount - g.E) - g.fut;
@@ -2423,8 +2487,9 @@ function calc() {
   // 有金额、服务期还没过，却没有任何月度执行 / 预测金额的 PO：认不出它属于哪个月，没法算成「已下」（多半是刚下的 PO 月度金额没填，或平台还没生成）
   const poNoFc = Object.values(byPo).filter(g => g.status === 'OPEN' && g.amount > 0 && g.E < 0.5 && g.cur + g.fut + g.B < 0.5 && g.mainM >= asOf)
     .map(g => ({ poNo: g.poNo, name: g.resName || '', amount: g.amount, start: g.startDate || '', end: g.endDate || '' }));
-  let poFrozen = 0, poReturn = 0, openCnt = 0;
-  Object.values(byPo).forEach(g => { if (g.status === 'OPEN') { openCnt++; poFrozen += g.frozen; poReturn += g.refund; } });
+  let poFrozen = 0, poReturn = 0, openCnt = 0, poNxFrozen = 0;
+  // 明年的 PO：算冻结（钱确实冻着）、不算「待验收 / 返还」
+  Object.values(byPo).forEach(g => { if (g.nx) { poFrozen += g.frozen; poNxFrozen += g.frozen; } else if (g.status === 'OPEN') { openCnt++; poFrozen += g.frozen; poReturn += g.refund; } });
   const willExecByCode = {}, refundByCode = {}, issuedByMonth = {}, issuedPoList = [], wallets = {}, refundPastByCode = {}, refundPastW = {}, refundCurByCode = {}, refundCurW = {};
   poList.forEach(r => {
     const i = info.get(r), c = r.budgetCode, p = projOfRow(r), g = byPo[r.poNo];
@@ -2716,7 +2781,10 @@ function calc() {
   const janCap0 = new Map(srcRows.map(r => [r, r.closing ? 0 : Math.max(0, leftAllOf(r) - shortNeedOf(r))]));
   const janTaken = new Map();   // 已经从这个来源拿给 1 月 PO 的钱
   const janRoom = r => (janCap0.get(r) || 0) - (janTaken.get(r) || 0);
-  if (curM >= 11) {
+  if (nxIssued > 500) {   // 1 月的 PO 已经下了（明年的 PO）：不再安排——能留给 1 月的 = 已下的那张；各来源「留 1 月」按实际下的拆分记（钱已经从钱包里拿掉，这里不再标 used）
+    janReserve = nxIssued;
+    nxRows.forEach(x => { const r0 = srcRows.find(s => s.code === x.code); if (r0) r0.jan += x.amt; janItems.push({ code: x.code, name: r0 ? r0.decName : x.code, proj: x.proj, amt: x.amt, issued: true }); });
+  } else if (curM >= 11) {
     let left = needJan;
     srcRows.slice().sort((a, b) => sum(b.wallets, w => Math.max(0, w.itw - (b.usedItw[w.proj] || 0))) - sum(a.wallets, w => Math.max(0, w.itw - (a.usedItw[w.proj] || 0)))).forEach(r => r.wallets.forEach(w => {
       if (left <= 0 || janRoom(r) <= 0) return;
@@ -3003,7 +3071,8 @@ shortList.forEach(x => { const r = srcRows.find(y => y.code === x.code && y.decN
         parts: splitParts(Y, nextM, advisePo(nextM), nextDetail.items, issuedByMonth[nextM] || 0)
       } : null,
       // ④ 1 月 PO（11 月预演；12 月就是本月的 PO 指令）
-      jan: { need: needJan, toIssue: ceilK(needJan), expect: needJan - cushionJan, base: basePo(Y + 1, 1), ot: otCost(Y + 1, 1), cushion: cushionJan, attend: attendOf(Y + 1, 1), fest: true, wd: janWd, reserve: janReserve, short: Math.max(0, needJan - janReserve), fromRefund: janFromRefund, fromCur: janFromCur, odBackTotal: janOdBack, alloc: janItems, hist: (poAvg > 0 && poAvgWd > 0) ? poAvg * janWd / poAvgWd : 0, daily: poDailyJan, parts: splitParts(Y + 1, 1, needJan, janItems, 0) },
+      // 1 月的 PO 已经下了（issued，明年的 PO）：toIssue = 还差多少（需要 − 已下，只报事实）、short = 比团队 1 月消耗少多少、alloc / parts = 实际那张的拆分（不再给比例表）
+      jan: { need: needJan, toIssue: ceilK(Math.max(0, needJan - nxIssued)), expect: needJan - cushionJan, base: basePo(Y + 1, 1), ot: otCost(Y + 1, 1), cushion: cushionJan, attend: attendOf(Y + 1, 1), fest: true, wd: janWd, reserve: janReserve, short: Math.max(0, (nxIssued > 500 ? needJan - cushionJan : needJan) - janReserve), fromRefund: janFromRefund, fromCur: janFromCur, odBackTotal: janOdBack, alloc: janItems, issued: nxIssued, issuedRows: nxRows, issuedList: nxList, hist: (poAvg > 0 && poAvgWd > 0) ? poAvg * janWd / poAvgWd : 0, daily: poDailyJan, parts: nxIssued > 500 ? [] : splitParts(Y + 1, 1, needJan, janItems, 0) },
       planAhead,
       // ② OD：本月 = 保证这个月底的扣减够用（必做，在锚定项目里）；往后 = 每个月底的扣减能不能继续只落在锚定项目（提醒）
       od: (() => {
@@ -3107,6 +3176,7 @@ shortList.forEach(x => { const r = srcRows.find(y => y.code === x.code && y.decN
     dataAhead: !!(po && curM >= 1 && curM <= 12 && po.asOf > curM),   // 导出里的当前月比电脑时间超前（月底平台先换了列）
    // 今天几月几号：待办的截止时间要看日子，不能只知道月份
     projects, hasProj, byPo, poParsedOld, wallets, odRemainTotal, odOverList, specialRows,
+    poNx: { total: nxIssued, frozen: poNxFrozen, deducted: nxDeducted, rows: nxRows, list: nxList, noSplit: nxNoSplit, excess: nxExcess },   // 明年的 PO（用今年的钱提前下的 1 月 PO）：合计、还冻着的、拆到各钱包的行、按 PO 的清单、拆不开的、钱包里不够扣的
     importNotes: (state.importNotes || []).filter(n => !n.year || +n.year === Y),   // 导入提醒按年显示（交接期两年的导入交替着来）
     odAsOfText: snap ? 'OD 执行截至 ' + (+snap.date.slice(5, 7)) + ' 月（平台口径，滞后约 1 个月）' : ''
   };
@@ -3208,8 +3278,9 @@ function leftoverHtml(d, lo) {
     '<div class="sub">' + gapWays(d, keepT) + '</div>');
   if (closeT > 500) seg.push('<span class="warn">今年结项、钱带不到明天的 <b>' + fmtCny(closeT) + '</b></span>（目标 100%，一分钱都不留给 1 月 PO）：' + lo.closeL.map(r => esc(r.decName) + ' <b>' + fmtCny(r.spare) + '</b>').join('、') +
     '<div class="sub">' + (keepT > 500 ? '想花掉：办法同上' : gapWays(d, closeT)) + '</div>');
-  if (spareT > 500) seg.push('各预算项超出目标的钱，1 月 PO 按团队需要下、用不完，还剩 <b>' + fmtCny(spareT) + '</b>：' + lo.spareL.map(r => esc(r.decName) + ' ' + fmtCny(r.spare)).join('、') +
-    '<div class="sub">' + ((keepT > 500 || closeT > 500) ? '想花掉：办法同上；' : gapWays(d, spareT) + '；') + '这部分本来就能留给 1 月 PO</div>');
+  const janDone = !!(d.jan && d.jan.issued > 500);   // 1 月的 PO 已经下了：剩下的钱不再说「本来就能留给 1 月 PO」
+  if (spareT > 500) seg.push('各预算项超出目标的钱，' + (janDone ? '1 月 PO 已下之后还剩' : '1 月 PO 按团队需要下、用不完，还剩') + ' <b>' + fmtCny(spareT) + '</b>：' + lo.spareL.map(r => esc(r.decName) + ' ' + fmtCny(r.spare)).join('、') +
+    '<div class="sub">' + ((keepT > 500 || closeT > 500) ? '想花掉：办法同上' : gapWays(d, spareT)) + (janDone ? '' : '；这部分本来就能留给 1 月 PO') + '</div>');
   return seg.map((h, i) => i ? '<div class="sub" style="margin-top:4px">' + h + '</div>' : h).join('') + tail;
 }
 
@@ -3234,7 +3305,8 @@ function buildAgenda(c, d, m) {
   if (d) {
     /* ① PO：1–11 月是下月的 PO；12 月是下旬下明年 1 月的 */
     if (d.isDec) {
-      if (J.toIssue > 0) addCard({ key: 'janPo:' + J.toIssue, due: '12-20 前', title: '下旬下 <b>1 月 PO</b>', amt: fmtCny(J.toIssue), lv: J.short > 0 ? 'amber' : '',
+      // 1 月的 PO 已经下了：不再出「下 PO」的待办（差多少在卡里说，下多少由用户定）
+      if (J.toIssue > 0 && !(J.issued > 500)) addCard({ key: 'janPo:' + J.toIssue, due: '12-20 前', title: '下旬下 <b>1 月 PO</b>', amt: fmtCny(J.toIssue), lv: J.short > 0 ? 'amber' : '',
         note: J.short > 0 ? '<span style="color:var(--red)">结余缺 ' + fmtCny(J.short) + '</span>（团队 1 月需要 ' + fmtCny(J.need) + '）' : '✓ 今年的结余够 1 月整月，团队不断档', goto: 'opsPo' });
     } else if (P && P.toIssue > 0) {
       const noFund = P.unfunded, pd = c.poDue;   // 20 号启动下月 PO 的下发流程，25 号前下完
@@ -3269,7 +3341,7 @@ function buildAgenda(c, d, m) {
         (d.baList.some(b => b.behind) && !d.fund.cash.shortNear ? '；到账进度落后时间进度（' + fmtPct(c.timeProg) + '）' : ''), goto: 'planCard' });
     /* ④ 催验收：往月没关闭的 PO 冻结着钱 */
     if (c.poReturn > 0) add({ key: 'accept:' + c.openCnt, due: d.yearEnd && !d.isDec ? '12-15 前' : '尽快', title: '<b>催验收</b>', amt: c.openCnt + ' 张',
-      note: '在途冻结 ' + fmtCny(c.poFrozen) + '，验收后返还 <b>' + fmtCny(c.poReturn) + '</b>' + (d.yearEnd ? '；12 月 15 日前完成，返还的钱才能用于 1 月 PO' : '；验收周期约 1 个月') + (O.lateRefund.length ? '；年终清算有 <b>' + fmtCny(sum(O.lateRefund, p => p.refundCur)) + '</b> 要等 11 月 PO 多下的部分验收返还（12 月下旬才到账），时间很紧' : ''), btn: 'goto:po', btnTxt: '看明细' });
+      note: '在途冻结 ' + fmtCny(c.poFrozen) + '，验收后返还 <b>' + fmtCny(c.poReturn) + '</b>' + ((c.poNx && c.poNx.frozen > 500) ? '（其中明年的 1 月 PO ' + fmtCny(c.poNx.frozen) + ' 不回今年，不用催）' : '') + (d.yearEnd ? '；12 月 15 日前完成，返还的钱才能用于 1 月 PO' : '；验收周期约 1 个月') + (O.lateRefund.length ? '；年终清算有 <b>' + fmtCny(sum(O.lateRefund, p => p.refundCur)) + '</b> 要等 11 月 PO 多下的部分验收返还（12 月下旬才到账），时间很紧' : ''), btn: 'goto:po', btnTxt: '看明细' });
     /* 年底 */
     if (d.yearEnd && d.short.total > 0) { const gapSpend = sum(d.short.list, x => Math.min(x.short, (x.un || 0) + x.odAble)), gapWait = sum(d.short.list, x => Math.min(Math.max(0, x.short - x.odAble), x.un || 0));   // 到不了目标的钱里：有对应的钱的（钱在手里的 ＋ 没到账的）、其中要等钱的
       addCard({ key: 'short:' + Math.round(d.short.total), due: '清算前', lv: d.short.able > 1000 ? 'amber' : 'red', title: '到年底有 <b>' + fmtCny(d.short.total) + '</b> 到不了目标', amt: d.short.list.length + ' 个来源' + (d.short.able > 1000 ? '，其中 ' + fmtCny(d.short.able) + ' 的钱还在' : ''),
@@ -3319,6 +3391,14 @@ function buildAgenda(c, d, m) {
     if (neg.length) notes.push(['amber', '平台余额为负', neg.map(x => esc(c.per[x].name) + ' 的剩余是 <b>' + fmtCny(c.per[x].remain) + '</b>').join('；') + '：多半是去年用去年的钱提前下了 1 月 PO、今年执行了，而「去年提前花的」没记或记得不够（现在记了 ' + fmtCny(c.earlyTotal) + '）——到数据管理 → 决策设置里补上', 'ruleCard']); }
   if (d && c.dataAhead) notes.push(['info', '数据比电脑时间超前', '平台导出里已经把 ' + c.dataAsOf + ' 月当成当月，电脑时间还是 ' + c.curM + ' 月。按电脑时间算的话，下月的 PO 还没开始执行——如果系统因此认错了下月的 PO，先把电脑时间核对一下，或等过了月底再导']);
   if (d && d.poNoFc.length) notes.push(['amber', '有 PO 认不出属于哪个月', d.poNoFc.map(g => '<b>' + esc(g.poNo) + '</b>（' + esc(g.name) + ' ' + fmtCny(g.amount) + (g.start ? '，' + esc(g.start) + (g.end ? ' ~ ' + esc(g.end) : '') : '') + '）').join('、') + '：有金额，但没有任何月度执行 / 预测金额——如果这是 12 月的 PO，系统没法把它算成「已下」。请到平台上核对这张 PO 的月度金额，重新导出 PO 明细', 'opsPo']);
+  { const nx = c.poNx;   // 明年的 PO：拆不开（PO 明细里没有月度金额）、或比对应钱包的剩余还多
+    if (nx && (nx.noSplit.length || sum(Object.values(nx.excess || {}), v => v) > 500)) {
+      const exc = sum(Object.values(nx.excess), v => v);
+      notes.push(['amber', '1 月 PO 没能从今年的可支配里拿掉',
+        nx.noSplit.map(g => '<b>' + esc(g.poNo) + '</b>（' + esc(g.name || '') + ' ' + fmtCny(g.amount) + (g.start ? '，' + esc(g.start) + ' 起' : '') + '）').join('、') +
+          (nx.noSplit.length ? '：PO 明细里没有它的月度金额，看板不知道它从哪些预算项出的——看今年的年底数时自己把它减掉；把明年的 PO 明细（里面有它 1 月的金额）一起导进来，看板就能认出来' : '') +
+          (exc > 500 ? (nx.noSplit.length ? '；另有 ' : '') + fmtCny(exc) + ' 比对应钱包的剩余还多，只扣到 0' : ''), 'opsPo']);
+    } }
   c.importNotes.filter(n => n && n.text).forEach(n => notes.push(['amber', '导入提醒', esc(n.text)]));
   if (c.team.hasPoCfg && c.team.attN.bad) notes.push(['red', '团队配置和实际对不上', '近几月的实际执行 ÷ 理论 = <b>' + c.team.attN.r.toFixed(2) + '</b>，差得太离谱——先核对数据（PO 明细是不是都导进来了、执行列记全了没有）；这期间 PO 建议按参数里的出勤系数算，安全垫按一天日额', 'teamCard']);
   else if (c.team.hasPoCfg && c.team.attF.bad) notes.push(['amber', '往年过年月份的数不可信', (c.team.attJan.bad && c.team.attCny.bad ? '往年 1 月和春节当月' : c.team.attJan.bad ? '往年 1 月' : '往年春节当月') + '的实际执行 ÷ 理论 = <b>' + c.team.attF.r.toFixed(2) + '</b>，和旁边的平月比差得太离谱——先核对数据；过年月份的 PO 建议先按平月算，安全垫按一天日额', 'teamCard']);
@@ -3345,7 +3425,7 @@ function renderOps(c, d, m, ag) {
     return null;
   }
   const P = d.po, J = d.jan, O = d.od, I = d.inflight;
-  $('#poHomeSub').textContent = (d.isDec ? '12 月下旬下 1 月 PO' : P ? (P.issued > 0.5 ? P.nextM + ' 月 PO 已下 ' + fmtCny(P.issued) : '为 ' + P.nextM + ' 月 PO（' + P.wd + ' 个工作日）') : '') + (c.snap ? ' · 数据截至 ' + c.snap.date : '');
+  $('#poHomeSub').textContent = (d.isDec ? (J.issued > 500 ? '1 月 PO 已下 ' + fmtCny(J.issued) : '12 月下旬下 1 月 PO') : P ? (P.issued > 0.5 ? P.nextM + ' 月 PO 已下 ' + fmtCny(P.issued) : '为 ' + P.nextM + ' 月 PO（' + P.wd + ' 个工作日）') : '') + (c.snap ? ' · 数据截至 ' + c.snap.date : '');
   const rowBy = {}; d.rows.forEach(r => { if (r.code) rowBy[r.code] = r; });
   const decName = x => (rowBy[x.code] && rowBy[x.code].decName) || x.name || x.code;   // 决策里用 IT 系统里的预算项名（在系统里操作时能直接对上）
   const planHtml = () => d.planAhead.length
@@ -3433,12 +3513,15 @@ function renderOps(c, d, m, ag) {
         '<details class="fold mini" id="yeSrc"' + (foldOpen.yeSrc ? ' open' : '') + '><summary>钱从哪来、冻结的钱怎么回来</summary>' +
         '<div class="sub">钱从哪来：' + (YP.poIssued > 0.5 ? '12 月 PO 的 ' + fmtCny(YP.poIssued) + ' 已冻结；其余 <b>' + fmtCny(leftPart) + '</b> 用 ' : '') +
         '现在可支配 ' + fmtCny(YP.have) + '　＋　冻结返还 ' + fmtCny(refundAll) + '（12-15 前 ' + fmtCny(YP.refundPast) + '、12 月下旬 ' + fmtCny(YP.refundCur) + '）</div>' +
-        (refundAll > 500 ? '<div class="sub">冻结的钱：现在冻着 <b>' + fmtCny(c.poFrozen) + '</b>（' + c.openCnt + ' 张），会执行掉 ' + fmtCny(c.poWillExec) + '，验收后返还 <b>' + fmtCny(refundAll) + '</b>。返还的怎么用：年终清算花掉 ' + fmtCny(Math.min(rf.od, refundAll)) + '，留给 1 月 PO ' + fmtCny(Math.min(rf.jan, Math.max(0, refundAll - rf.od))) + (rf.idle > 500 ? '，1 月 PO 也用不上的 ' + fmtCny(rf.idle) : '') + '</div>' : '') +
+        (refundAll > 500 ? '<div class="sub">冻结的钱：现在冻着 <b>' + fmtCny(c.poFrozen) + '</b>（' + c.openCnt + ' 张' + ((c.poNx && c.poNx.frozen > 500) ? '，其中明年的 1 月 PO ' + fmtCny(c.poNx.frozen) + '，不回今年' : '') + '），会执行掉 ' + fmtCny(c.poWillExec) + '，验收后返还 <b>' + fmtCny(refundAll) + '</b>。返还的怎么用：年终清算花掉 ' + fmtCny(Math.min(rf.od, refundAll)) + '，留给 1 月 PO ' + fmtCny(Math.min(rf.jan, Math.max(0, refundAll - rf.od))) + (rf.idle > 500 ? '，1 月 PO 也用不上的 ' + fmtCny(rf.idle) : '') + '</div>' : '') +
+        ((c.poNx && c.poNx.frozen > 500 && !(refundAll > 500)) ? '<div class="sub">冻结的钱：现在冻着 <b>' + fmtCny(c.poFrozen) + '</b>，其中明年的 1 月 PO <b>' + fmtCny(c.poNx.frozen) + '</b>——用今年的钱提前下的，明年在那些预算项上执行，不回今年；会执行掉 ' + fmtCny(c.poWillExec) + '，验收后返还 ' + fmtCny(refundAll) + '</div>' : '') +
         (d.poNoFc.length ? '<div class="sub warn">另有 ' + fmtCny(sum(d.poNoFc, g => g.amount)) + '（' + d.poNoFc.length + ' 张）认不出属于哪个月，先核对</div>' : '') + '</details></span></div>' +
-      '<div class="yc-row"><span class="yc-k">② 1 月 PO</span><span>按平月出勤需要 <b>' + fmtCny(J.need) + '</b>；能留 <b>' + fmtCny(J.reserve) + '</b>' +
-        (Object.keys(janBy).length ? '<span class="muted">（来自 ' + Object.keys(janBy).map(k => esc(k) + ' ' + fmtCny(janBy[k])).join('、') + '；只算各预算项超出目标的部分）</span>' : '') +
-        (d.rows.some(r => r.closing) ? '<span class="muted">　目标 100% 的预算项今年结项，不留给 1 月</span>' : '') +
-        (J.short > 0.5 ? '，<span class="bad">缺 <b>' + fmtCny(J.short) + '</b></span>' : '，<span style="color:var(--green)">够 ✓</span>') +
+      '<div class="yc-row"><span class="yc-k">② 1 月 PO</span><span>' + (J.issued > 500
+        ? '已下 <b>' + fmtCny(J.issued) + '</b>（' + J.issuedList.length + ' 张，用今年的结余；明年在那些预算项上执行，不回今年）' + (Object.keys(janBy).length ? '<span class="muted">（来自 ' + Object.keys(janBy).map(k => esc(k) + ' ' + fmtCny(janBy[k])).join('、') + '）</span>' : '') + '；团队按平月出勤需要 <b>' + fmtCny(J.need) + '</b>'
+        : '按平月出勤需要 <b>' + fmtCny(J.need) + '</b>；能留 <b>' + fmtCny(J.reserve) + '</b>' +
+          (Object.keys(janBy).length ? '<span class="muted">（来自 ' + Object.keys(janBy).map(k => esc(k) + ' ' + fmtCny(janBy[k])).join('、') + '；只算各预算项超出目标的部分）</span>' : '')) +
+        (d.rows.some(r => r.closing) && !(J.issued > 500) ? '<span class="muted">　目标 100% 的预算项今年结项，不留给 1 月</span>' : '') +
+        (J.short > 0.5 ? '，<span class="bad">' + (J.issued > 500 ? '还差' : '缺') + ' <b>' + fmtCny(J.short) + '</b></span>' : '，<span style="color:var(--green)">够 ✓</span>') +
         (keepT > 500 ? '<div class="sub warn">没达标的预算项里，到目标还差的那部分钱 <b>' + fmtCny(keepT) + '</b> 留给今年（只能走 OD），没算进 1 月的钱</div>' : '') + '</span></div>' +
       '<div class="yc-row"><span class="yc-k">③ 花不完</span><span>' +
         (nov ? leftoverHtml(d, lo) : (lo.total > 500 ? '<b>' + fmtCny(lo.total) + '</b>——哪几个预算项、各多少、想花掉怎么办，见上面的「下 PO」卡' : '<span style="color:var(--green)">没有 ✓</span>')) + '</span></div>' +
@@ -3455,7 +3538,20 @@ function renderOps(c, d, m, ag) {
     : (P.toIssue - P.funded > 1000 ? '<span class="bad">不够：有 <b>' + fmtCny(Math.round((P.toIssue - P.funded) / 1000) * 1000) + '</b> 没有钱可出</span>' + (moneyWhy(c, d) ? '——' + moneyWhy(c, d) : '')
       : poEv ? '<span style="color:var(--green)">够 ✓</span>，下完手里还有 ' + fmtCny(poEv.avail) + (cs0 ? '；<span class="bad">不过到 ' + esc(cs0.when) + '（' + esc(cs0.label) + '）时会差 ' + fmtCny(cs0.short) + '</span>' : '，到年底的钱也都够 ✓') : '');
   const beforePo = (x, nextTxt) => x.odBackTotal > 0.5 ? q('下之前要先做', '先把 <b>' + fmtCny(x.odBackTotal) + '</b> 的 <span class="warn">OD 额度调回 IT外包</span>（后面的 OD 扣减用不到的额度，就是下面标〔〕的那些预算项' + nextTxt + '）') : '';
-  if (d.isDec) {
+  if (d.isDec && J.issued > 500) {
+    // 1 月的 PO 已经下了（用今年的钱，见 calc 里的「明年的 PO」）：不再建议下多少——已下多少、出自哪里、比团队需要差多少，只报事实（下多少由用户定）
+    const okNx = J.issued >= J.expect - 1000, rowsOf = {}, nosplit = new Set((c.poNx.noSplit || []).map(g => g.poNo));
+    J.issuedRows.forEach(x => { (rowsOf[x.poNo] = rowsOf[x.poNo] || []).push(x); });
+    parts.po += '<div class="ins ' + (okNx ? 'ok' : '') + '" id="opsPo"><div class="ins-head">' + (okNx ? '✓ 1 月 PO 已下 <b>' + fmtCny(J.issued) + '</b>，够 1 月整月' : '1 月 PO 已下 <b>' + fmtCny(J.issued) + '</b>') + '</div>' +
+      '<div class="ins-sub">' + (okNx ? (J.issued > J.need + 1000 ? '比建议金额（' + fmtCny(J.need) + '）多 ' + fmtCny(J.issued - J.need) : '和建议金额（' + fmtCny(J.need) + '）一致') : '比团队 1 月消耗的估计（' + fmtCny(J.expect) + '）少 <b>' + fmtCny(J.expect - J.issued) + '</b>；下多少由你定，这里只是告诉你差多少') +
+        '。这笔钱明年在那些预算项上执行、不回今年，也不算验收返还；平台没有从今年的剩余里扣它，' + (sum(J.issuedRows, i => i.amt) > 500 ? '看板已经把它从今年的可支配里拿掉' : '看板还没能把它从今年的可支配里拿掉（见下）') + '。</div>' +
+      J.issuedList.map(p => { const its = rowsOf[p.poNo] || []; return '<div class="ins-sub">' + (p.start ? esc(p.start) + ' 起，' : '') + '<b>' + esc(p.poNo) + '</b> ' + fmtCny(p.amt) +
+        (its.length ? '，出自：' + its.map(i => esc(decName({ code: i.code, name: '' })) + ' ' + fmtCny(i.amt)).join('、') : '') +
+        (nosplit.has(p.poNo) ? ' <span class="warn">PO 明细里没有它的月度金额，拆不到各预算项——今年的可支配里还没扣掉它，看年底数时自己减掉</span>' : '') + '</div>'; }).join('') +
+      q('钱够不够', okNx ? '<span style="color:var(--green)">够 ✓</span>（团队 1 月需要 ' + fmtCny(J.expect) + '）' : '比团队 1 月的消耗（' + fmtCny(J.expect) + '）少 <b>' + fmtCny(J.expect - J.issued) + '</b>——能撑到几号，看 ' + (c.Y + 1) + ' 年首页的「1 月的钱够不够」') +
+      q('下完还剩多少', lo.total > 500 ? '<b>' + fmtCny(lo.total) + '</b> 花不完（1 月 PO 已下之后，手里还剩这些）：<br>' + leftoverHtml(d, lo) : '<span style="color:var(--green)">没有 ✓</span>　<span class="muted">1 月 PO 已下，手里的钱都有安排</span>') +
+      planHtml() + '</div>';
+  } else if (d.isDec) {
     parts.po += '<div class="ins" id="opsPo"><div class="ins-head">下旬下 <b>1 月 PO</b>：<b class="big">' + fmtCny(J.toIssue) + '</b></div>' +
       '<div class="ins-sub">' + howTxt(J) + '</div>' +
       q('钱够不够', poEnough + (J.fromRefund > 0 ? '；其中 ' + fmtCny(J.fromRefund) + ' 要等往月 PO 在 12 月 15 日前验收返还' : '') + (J.fromCur > 0 ? '，' + fmtCny(J.fromCur) + ' 要等 11 月的 PO 在 12 月下旬验收返还' : '')) +
@@ -3631,7 +3727,8 @@ function renderOps(c, d, m, ag) {
     const poNoMoney = (nov && P) ? P.unfunded : 0;   // 还要下的里面没有钱包可出的（已经下了的部分钱已冻结，不算）
     const odNoMoney = (YP.curOd ? YP.curOd.left : 0) + (YP.decOd ? YP.decOd.left : 0);
     const gapSpend = sum(d.short.list, x => Math.min(x.short, (x.un || 0) + x.odAble)), gapNoMoney = Math.max(0, d.short.total - gapSpend);   // 到不了目标的钱里：有对应的钱的 / 钱本身不够的
-    const janUnfunded = Math.max(0, J.need - J.reserve);
+    const janUnfunded = J.issued > 500 ? J.short : Math.max(0, J.need - J.reserve);   // 1 月的 PO 已经下了：差多少按团队消耗算（不含安全垫），和「下 PO」卡一致
+    const nxDED = (c.poNx && c.poNx.deducted) || 0;   // 1 月 PO 里已经从今年钱包拿掉的钱
     const steps = [];
     if (nov && P) {
       if (YP.poIssued > 0.5) steps.push({ when: '已下', title: '12 月 PO 已下（' + new Set(P.issuedList.map(x => x.poNo)).size + ' 张，钱已冻结）', amt: YP.poIssued, from: walletsOf(w => w.poIssued), note: '服务期覆盖 12 月，预计 12 月执行' });
@@ -3645,7 +3742,7 @@ function renderOps(c, d, m, ag) {
       from: d.short.list.map(x => { const b = Math.min(x.short, x.odAble), a = Math.min(x.short - b, x.un || 0), c = x.short - b - a;
         return esc(x.name) + ' 差 <b>' + fmtCny(x.short) + '</b>' + (b > 1000 ? '（钱在手里 ' + fmtCny(b) + '，只能靠 OD 花）' : '') + (a > 1000 ? (b > 1000 ? '；' : '（') + fmtCny(a) + ' 还没到账' + (b > 1000 ? '' : '）') : '') + (c > 1000 ? (b + a > 1000 ? '；' : '（') + fmtCny(c) + ' 的钱本身不够' + (b + a > 1000 ? '' : '）') : ''); }).join('、'),
       note: (gapSpend > 1000 ? gapWays(d, gapSpend) + '。' : '') + (gapNoMoney > 1000 ? '另有 ' + fmtCny(gapNoMoney) + ' 是这些来源的钱本身不够（都花了也到不了目标）。' : '') + (sum(d.short.list, x => Math.min(Math.max(0, x.short - x.odAble), x.un || 0)) > 1000 ? '钱还没到账的先催 BA' : '') });
-    steps.push({ when: nov ? '12-20' : '现在', title: '下 1 月 PO（用达标之后剩下的钱）', amt: J.reserve, from: (J.parts && J.parts.length) ? J.parts.map(partHtml).join('') : allocHtml(J.alloc),
+    steps.push({ when: J.issued > 500 ? '12 月下旬' : nov ? '12-20' : '现在', title: J.issued > 500 ? '1 月 PO 已下（用今年的结余；明年在那些预算项上执行，不回今年）' : '下 1 月 PO（用达标之后剩下的钱）', amt: J.reserve, from: (J.parts && J.parts.length) ? J.parts.map(partHtml).join('') : allocHtml(J.alloc),
       note: '团队 1 月需要 ' + fmtCny(J.need) + (janUnfunded > 0.5 ? '，<b style="color:var(--red)">缺 ' + fmtCny(janUnfunded) + '</b>（只能满足 ' + (J.need > 0 ? Math.round(J.reserve / J.need * 100) : 0) + '%）' : '，✓ 够') + (J.odBackTotal > 0.5 ? '；其中 ' + fmtCny(J.odBackTotal) + ' 要先把 OD 额度调回 IT外包' : '') + (sum(d.rows, x => x.keep) > 500 ? '；能留的钱只算各预算项超出目标的部分——没达标的预算项里，到目标还差的 ' + fmtCny(sum(d.rows, x => x.keep)) + ' 留给今年（只能走 OD），没算进来' : '') });
     if (d.unspent > 500) steps.push({ when: '年底', title: '留足 1 月 PO 之后还剩的钱（花不完；含今年结项、带不到明天的）', amt: d.unspent, from: d.rows.filter(r => r.spare > 500).map(r => esc(r.decName) + ' ' + fmtCny(r.spare)).join('、'), note: '各预算项超出目标的部分，加上今年结项（目标 100%）带不到明天的钱。想花掉：找别人多挂 OD / 找别人在你的预算项下挂 PO' });
     const odMust = (YP.curOd ? YP.curOd.need : 0) + (YP.decOd ? YP.decOd.need : 0);
@@ -3653,14 +3750,14 @@ function renderOps(c, d, m, ag) {
     const moneyIn = d.refundPast + (nov ? d.refundCur : 0);
     const verdict = (poNoMoney + odNoMoney > 0.5)
       ? '<b style="color:var(--red)">钱不够：</b>' + [poNoMoney > 0.5 ? '12 月 PO 有 ' + fmtCny(poNoMoney) + ' 没有着落' : '', odNoMoney > 0.5 ? 'OD 有 ' + fmtCny(odNoMoney) + ' 没有钱扣' : ''].filter(Boolean).join('、') + '——' + (moneyWhy(c, d) || '钱都到了，是规划本身不够')
-      : (janUnfunded > 0.5 ? '<b style="color:var(--amber)">今年的硬性支出都够</b>；留给 1 月的差 ' + fmtCny(janUnfunded) : '<b style="color:var(--green)">都够</b>');
+      : (janUnfunded > 0.5 ? '<b style="color:var(--amber)">今年的硬性支出都够</b>；' + (J.issued > 500 ? '1 月 PO 比团队 1 月的消耗少 ' : '留给 1 月的差 ') + fmtCny(janUnfunded) : '<b style="color:var(--green)">都够</b>');
     // 按钱包看：每个钱包的钱怎么进出（现在可用 ＋ 返还到账 − 各项支出 ＝ 年底剩余）
     const cols = [['12 月 PO 已下', w => w.poIssued], ['现在可用', w => w.now], ['返还到账', w => w.refundPast + w.refundCur]].concat(nov ? [['12 月 PO 这次下', w => w.po], ['OD 11 月', w => w.odCur], ['OD 年底清算', w => w.odDec]] : [['OD 年底清算', w => w.odCur]]).concat([['1 月 PO', w => w.jan], ['年底剩余', w => w.left]]);
     const ws = YP.wallets.filter(w => w.poIssued + w.now + w.refundPast + w.refundCur + w.po + w.odCur + w.odDec + w.jan > 0.5).sort((a, b) => (b.now + b.refundPast + b.refundCur) - (a.now + a.refundPast + a.refundCur));
     const n0 = v => v > 0.5 ? fmtCny(v) : '<span class="muted">—</span>';
-    parts.year += foldHtml('opsYear', '安排表：到明年 1 月，每一笔钱按先后排' + (poNoMoney + odNoMoney > 0.5 ? '（<span style="color:var(--red)">钱不够 ' + fmtCny(poNoMoney + odNoMoney) + '</span>）' : '') + (janUnfunded > 0.5 ? '（1 月缺 ' + fmtCny(janUnfunded) + '）' : ''),
-      '<div class="ins-sub">总账：到年底还要花 <b>' + fmtCny(must) + '</b>（12 月 PO 将执行 ' + fmtCny(YP.poWill) + ' ＋ OD ' + fmtCny(odMust) + '）＋ 留给 1 月 <b>' + fmtCny(J.reserve) + '</b> ＝ <b>' + fmtCny(must + J.reserve) + '</b>；钱的来源：' + (YP.poIssued > 0.5 ? '12 月 PO 已冻结 ' + fmtCny(YP.poIssued) + ' ＋ ' : '') + '现在可用 ' + fmtCny(YP.have) + ' ＋ 验收返还 ' + fmtCny(moneyIn) + ' ＝ <b>' + fmtCny(YP.poIssued + YP.have + moneyIn) + '</b>。' + verdict + '</div>' +
-      (YP.janMax > 0.5 ? '<div class="ins-sub muted">留给 1 月的钱 = 各预算项超出目标的部分（目标 100% 的今年结项，不算），理论上限 ' + fmtCny(YP.janMax) + '；其中约 ' + fmtCny(YP.beyond) + ' 被超出目标的执行占用（12 月的 PO、OD 超出目标的部分，今年必须花）。想给 1 月多留：催 BA 把没到账的预算补齐（到了以后，超出目标的部分能给 1 月）' + (sum(d.rows, r => r.keep) > 500 ? '；或调低没达标来源的目标（它们留给今年的钱有 ' + fmtCny(sum(d.rows, r => r.keep)) + '，调低了就腾给 1 月）' : '') + '。</div>' : '') +
+    parts.year += foldHtml('opsYear', '安排表：到明年 1 月，每一笔钱按先后排' + (poNoMoney + odNoMoney > 0.5 ? '（<span style="color:var(--red)">钱不够 ' + fmtCny(poNoMoney + odNoMoney) + '</span>）' : '') + (janUnfunded > 0.5 ? (J.issued > 500 ? '（1 月 PO 已下，差 ' : '（1 月缺 ') + fmtCny(janUnfunded) + '）' : ''),
+      '<div class="ins-sub">总账：到年底还要花 <b>' + fmtCny(must) + '</b>（12 月 PO 将执行 ' + fmtCny(YP.poWill) + ' ＋ OD ' + fmtCny(odMust) + '）＋ ' + (J.issued > 500 ? '1 月 PO 已下' : '留给 1 月') + ' <b>' + fmtCny(J.reserve) + '</b> ＝ <b>' + fmtCny(must + J.reserve) + '</b>；钱的来源：' + (nxDED > 500 ? '1 月 PO 的钱 ' + fmtCny(nxDED) + ' ＋ ' : '') + (YP.poIssued > 0.5 ? '12 月 PO 已冻结 ' + fmtCny(YP.poIssued) + ' ＋ ' : '') + '现在可用 ' + fmtCny(YP.have) + ' ＋ 验收返还 ' + fmtCny(moneyIn) + ' ＝ <b>' + fmtCny(nxDED + YP.poIssued + YP.have + moneyIn) + '</b>。' + verdict + '</div>' +
+      (YP.janMax > 0.5 && !(J.issued > 500) ? '<div class="ins-sub muted">留给 1 月的钱 = 各预算项超出目标的部分（目标 100% 的今年结项，不算），理论上限 ' + fmtCny(YP.janMax) + '；其中约 ' + fmtCny(YP.beyond) + ' 被超出目标的执行占用（12 月的 PO、OD 超出目标的部分，今年必须花）。想给 1 月多留：催 BA 把没到账的预算补齐（到了以后，超出目标的部分能给 1 月）' + (sum(d.rows, r => r.keep) > 500 ? '；或调低没达标来源的目标（它们留给今年的钱有 ' + fmtCny(sum(d.rows, r => r.keep)) + '，调低了就腾给 1 月）' : '') + '。</div>' : '') +
       (c.curM >= 11 ? '<div class="ins-sub muted">明年的规划下来后：用顶栏切到明年 → 开启新年（复制今年的规划和参数，再改金额）→ 明年首页有「新年测算」（团队人数够不够、能留多少给后年 1 月）。1 月的 PO 按今年的结余下；到看 2 月的 PO 时，明年的预算还没到账看板会提醒。</div>' : '') +
       '<div class="tbl-wrap"><table class="tbl tbl-steps"><thead><tr><th>时间</th><th>动作</th><th class="num">金额</th><th>钱从哪来</th></tr></thead><tbody>' +
       steps.map(s => '<tr' + (s.gap ? ' class="gap-row"' : '') + '><td class="muted" style="white-space:nowrap">' + s.when + '</td><td><b>' + s.title + '</b></td><td class="num">' + (s.gap ? '<span class="muted">—</span>' : '<b>' + fmtCny(s.amt) + '</b>') + '</td><td>' + (s.from || '') + (s.note ? '<div class="muted" style="margin-top:2px">' + s.note + '</div>' : '') + '</td></tr>').join('') +
@@ -4013,7 +4110,7 @@ function buildVerdict(c, d) {
   if (B > 3000) acts.push('<b>年底有 ' + fmtCny(B) + ' 花不掉</b>（' + bNames.map(esc).join('、') + '）：' + gapWays(d, B));
   else if (A > 3000 && !baUnits.length) acts.push('<b>到不了目标的钱里 ' + fmtCny(A) + ' 还没到账</b>——先催 BA');
   if (C > 3000) acts.push('<b>钱本身不够</b>：' + fmtCny(C) + '（' + cNames.map(esc).join('、') + '）——这些来源的钱都花了也到不了目标');
-  if (d.yearEnd && J && J.short > 500 && sum(d.rows, r => r.keep) >= J.short) acts.push('<b>1 月 PO 缺 ' + fmtCny(J.short) + '</b>：调低某个没达标来源的目标就能补足（目标由你权衡）');   // 腾不出钱的情况不算"要你处理"，只在那行结论里写缺多少
+  if (d.yearEnd && J && !(J.issued > 500) && J.short > 500 && sum(d.rows, r => r.keep) >= J.short) acts.push('<b>1 月 PO 缺 ' + fmtCny(J.short) + '</b>：调低某个没达标来源的目标就能补足（目标由你权衡）');   // 腾不出钱的情况不算"要你处理"，只在那行结论里写缺多少
   if (c.checks.length || teamBad) acts.push('<b>先核对数据</b>：' + [c.checks.length ? '两表不符 ' + c.checks.length + ' 项' : '', teamBad ? '团队配置和实际对不上' : ''].filter(Boolean).join('、') + '——数据不对，上面的结论不可靠');
   return {
     lv, head, acts,
@@ -4055,6 +4152,7 @@ function renderOverview(c, d) {
   const v = buildVerdict(c, d), mark = { ok: '✓', warn: '⚠', bad: '✗' };
   card.classList.add('v-' + v.lv);
   const itwRemain = sum(c.codes, x => c.per[x].itwRemain), odRemain = c.remainTotal - itwRemain;
+  const nxF = (c.poNx && c.poNx.frozen) || 0, nxOn = nxF > 500;   // 明年的 1 月 PO（用今年的钱提前下的）：算冻结，不算返还、不在可支配里
   /* 接下来要花：11、12 月 = 到年底还要花的（12 月 PO ＋ OD）；平时 = 这次要下的 PO ＋ 当月到年底的 OD */
   const poNow = d.isDec ? (J.toIssue || 0) : (P ? P.toIssue : 0), odAll = O.curNeed + O.futureNeed;
   const spend = ye ? YP.rest.total : poNow + odAll;
@@ -4063,7 +4161,7 @@ function renderOverview(c, d) {
     : (poNow > 500 ? (d.isDec ? '1 月 PO ' : P.nextM + ' 月 PO ') + fmtCny(poNow) + (odAll > 500 ? ' ＋ ' : '') : '') + (odAll > 500 ? '当月到年底的 OD ' + fmtCny(odAll) : '');
   const cs = d.fund.cash.short, evs = d.fund.cash.events, minEv = evs.length ? evs.reduce((m, e) => e.avail < m.avail ? e : m, evs[0]) : null;
   const okTxt = cs ? '<span class="bad">不够：到 ' + esc(cs.when) + ' 差 <b>' + fmtCny(cs.short) + '</b></span>' : '<span class="c-green">钱够 ✓</span>' + (ye && minEv ? '，最紧的时候（' + esc(minEv.when) + '）手里还有 ' + fmtCny(minEv.avail) : '');
-  const janTxt = ye ? '<br>1 月 PO 需要 ' + fmtCny(J.need) + '，能留 <b>' + fmtCny(J.reserve) + '</b>' + (J.short > 0.5 ? '，<span class="bad">缺 ' + fmtCny(J.short) + '</span>' : ' ✓') : '';
+  const janTxt = ye ? (J.issued > 500 ? '<br>1 月 PO 已下 <b>' + fmtCny(J.issued) + '</b>' + (J.short > 0.5 ? '，团队 1 月需要 ' + fmtCny(J.expect) + '，<span class="bad">还差 ' + fmtCny(J.short) + '</span>' : '，✓ 够 1 月整月') : '<br>1 月 PO 需要 ' + fmtCny(J.need) + '，能留 <b>' + fmtCny(J.reserve) + '</b>' + (J.short > 0.5 ? '，<span class="bad">缺 ' + fmtCny(J.short) + '</span>' : ' ✓')) : '';
   const un = d.ungrantedTotal || 0, unN = (d.baUnits || []).filter(u => u.un > u.tol).length;   // 规划了还没到账
   const miss = d.rows.filter(r => r.assessed && !r.hit && r.short > 3000);                        // 只差零头的不算
   const tgt = d.weightedTarget != null ? d.weightedTarget : yearParams(c.Y).execRateTarget;
@@ -4085,15 +4183,15 @@ function renderOverview(c, d) {
   const projHtml = projRows.length ? '<div class="ov-proj"><div class="tbl-wrap"><table class="tbl tbl-ovproj"><thead><tr><th>钱按花钱项目</th><th class="num">现在手里<div class="sub">可支配</div></th><th class="num">PO 冻结<div class="sub">在途的 PO</div></th><th class="num">验收后预计返还</th><th class="num">返还后手里有<div class="sub">现在 ＋ 返还</div></th></tr></thead><tbody>' +
     projRows.map(p => '<tr><td><b>' + esc(p.pk) + '</b></td>' + cell(p.itw + p.od, 'IT外包 ' + fmtCny(p.itw) + (p.od > 500 ? ' · OD 额度 ' + fmtCny(p.od) : '')) + cell(p.frozen, p.frozen > 500 ? p.nPo + ' 张' : '') + cell(p.refund) + cell(p.itw + p.od + p.refund) + '</tr>').join('') +
     (projRest > 500 ? '<tr><td><span class="muted">没分到花钱项目的</span></td>' + cell(projRest) + '<td class="num"><span class="muted">—</span></td><td class="num"><span class="muted">—</span></td>' + cell(projRest) + '</tr>' : '') +
-    '<tr class="sub-total"><td>合计</td>' + cell(c.remainTotal, 'IT外包 ' + fmtCny(itwRemain) + ' · OD 额度 ' + fmtCny(odRemain)) + cell(c.poFrozen, c.openCnt + ' 张') + cell(c.poReturn) + cell(c.remainTotal + c.poReturn) + '</tr>' +
+    '<tr class="sub-total"><td>合计</td>' + cell(c.remainTotal, 'IT外包 ' + fmtCny(itwRemain) + ' · OD 额度 ' + fmtCny(odRemain)) + cell(c.poFrozen, c.openCnt + ' 张' + (nxOn ? '，另含明年的 1 月 PO ' + fmtCny(nxF) : '')) + cell(c.poReturn) + cell(c.remainTotal + c.poReturn) + '</tr>' +
     '</tbody></table></div>' +
-    '<div class="ov-note">PO 冻结 = 在途的 PO 里还没执行的钱：其中约 ' + fmtCny(Math.max(0, c.poFrozen - c.poReturn)) + ' 会执行掉，' + fmtCny(c.poReturn) + ' 验收后回到手里。' + (c.poExclFrozen > 0.5 ? '剔除出决策的 PO 另冻着 ' + fmtCny(c.poExclFrozen) + '，没算在这里。' : '') + '按预算项拆开的明细在「预算来源」页。</div></div>' : '';
+    '<div class="ov-note">PO 冻结 = 在途的 PO 里还没执行的钱：其中约 ' + fmtCny(Math.max(0, c.poFrozen - c.poReturn - nxF)) + ' 会执行掉，' + fmtCny(c.poReturn) + ' 验收后回到手里。' + (nxOn ? '明年的 1 月 PO ' + fmtCny(nxF) + ' 也冻着（用今年的钱提前下的）：明年在那些预算项上执行，不回今年，也不在今年的可支配里。' : '') + (c.poExclFrozen > 0.5 ? '剔除出决策的 PO 另冻着 ' + fmtCny(c.poExclFrozen) + '，没算在这里。' : '') + '按预算项拆开的明细在「预算来源」页。</div></div>' : '';
   el.innerHTML = '<div class="ov-head"><span class="v-lab">本期结论</span><span class="muted">截至 ' + esc(String(c.snap.date || '').slice(5)) + '</span>　<b>' + mark[v.lv] + ' ' + v.head + '</b>' +
     (ye && spareAll > 500 ? '　<span class="warn">另有 <b>' + fmtCny(spareAll) + '</b> 花不完</span>' + (loTxt ? '：' + loTxt : '') : '') + '</div>' +
     '<div class="ov-grid">' +
     tile('可支配的钱', '<span class="' + (cs ? 'c-red' : '') + '">' + fmtCny(c.remainTotal) + '</span>',
       'IT外包 ' + fmtCny(itwRemain) + ' · OD 额度 ' + fmtCny(odRemain) + (O.excessOd > 10000 ? '<span class="warn">（多余 OD ' + fmtCny(O.excessOd) + '）</span>' : '') +
-      (projRows.length ? '<br>按花钱项目拆开，见下面' : '<br>另冻着 ' + fmtCny(c.poFrozen) + '（' + c.openCnt + ' 张），验收后返还约 ' + fmtCny(c.poReturn) + (c.poExclFrozen > 0.5 ? '；剔除的 PO 另冻着 ' + fmtCny(c.poExclFrozen) : '')), 'moneyCard') +
+      (projRows.length ? '<br>按花钱项目拆开，见下面' : '<br>另冻着 ' + fmtCny(c.poFrozen) + '（' + c.openCnt + ' 张' + (nxOn ? '，另含明年的 1 月 PO ' + fmtCny(nxF) : '') + '），验收后返还约 ' + fmtCny(c.poReturn) + (c.poExclFrozen > 0.5 ? '；剔除的 PO 另冻着 ' + fmtCny(c.poExclFrozen) : '')), 'moneyCard') +
     tile('接下来要花', (ye ? '到年底 ' : '') + '<b>' + fmtCny(spend) + '</b>', spendTxt + '<br>' + okTxt + janTxt, 'moneyCard') +
     tile('预算到账', un > 500 ? '<span class="c-amber">未到账 ' + fmtCny(un) + '</span>' : '<span class="c-green">✓ 都到了</span>',
       '规划 ' + fmtCny(c.planCnyTotal) + ' · 已到账 ' + fmtCny(c.availTotal) + '（含往年结转' + (c.earlyTotal > 500 ? '、去年提前花的 ' + fmtCny(c.earlyTotal) : '') + '）' + (un > 500 ? '<br>' + unN + ' 条规划还没到账' + (d.baList.length ? '，' + d.baList.length + ' 条要催' : '') : ''), 'planCard') +
@@ -4195,7 +4293,7 @@ function renderNow() {
       try { const pd = calc().poDecision;
         if (pd && pd.jan) {
           const cand = (pd.jan.alloc || []).filter(x => x && x.code && x.amt > 500), auto = ((state.years || {})[Y] || {}).earlyAuto === true;
-          carry = '去年那边：预计用去年的结余下 1 月 PO <b>' + fmtCny(pd.jan.reserve) + '</b>。这笔钱今年执行时算「去年提前花的」——算今年的到账和执行，要申请的钱相应少这么多' +
+          carry = (pd.jan.issued > 500 ? '去年那边：1 月 PO 已下 <b>' + fmtCny(pd.jan.issued) + '</b>（用去年的结余）' : '去年那边：预计用去年的结余下 1 月 PO <b>' + fmtCny(pd.jan.reserve) + '</b>') + '。这笔钱今年执行时算「去年提前花的」——算今年的到账和执行，要申请的钱相应少这么多' +
             (earlyRows(Y).length ? '（已记进来' + (auto ? '，12 月里跟着那边的安排变，你改过之后就按你的' : '') + '；数据管理 → 决策设置里可以改）。'
               : cand.length ? '。<a class="lnk" data-action="early:carry">按去年下 PO 的安排记进来</a>（现在上面的「要申请钱的规划」还没减这笔，共 ' + fmtCny(cand.reduce((a, x) => a + x.amt, 0)) + '）。'
                 : '（开启新年时自动带过来；数据管理 → 决策设置里可以改）。');
@@ -4241,7 +4339,7 @@ function renderNow() {
     const O = d.od, J = d.jan, cs = d.fund.cash.short, unspent = sum(d.rows, r => r.spare);
     const poNow = d.isDec ? (J.toIssue || 0) : (d.po ? d.po.toIssue : 0), odAll = O.curNeed + O.futureNeed;
     const moneySum = ye
-      ? '钱怎么排：到年底还要花 <b>' + fmtCny(d.yearPlan.rest.total) + '</b>，' + (cs ? '<span style="color:var(--red)">钱不够</span>' : '钱够 ✓') + (J.short > 0.5 ? '；1 月 PO <span style="color:var(--red)">缺 ' + fmtCny(J.short) + '</span>' : '；1 月 PO ✓ 够') + (unspent > 500 ? '；花不完 <b>' + fmtCny(unspent) + '</b>' : '')
+      ? '钱怎么排：到年底还要花 <b>' + fmtCny(d.yearPlan.rest.total) + '</b>，' + (cs ? '<span style="color:var(--red)">钱不够</span>' : '钱够 ✓') + (J.issued > 500 ? '；1 月 PO 已下 ' + fmtCny(J.issued) + (J.short > 0.5 ? '，<span style="color:var(--red)">差 ' + fmtCny(J.short) + '</span>' : ' ✓') : J.short > 0.5 ? '；1 月 PO <span style="color:var(--red)">缺 ' + fmtCny(J.short) + '</span>' : '；1 月 PO ✓ 够') + (unspent > 500 ? '；花不完 <b>' + fmtCny(unspent) + '</b>' : '')
       : '钱怎么排：' + (cs ? '<span style="color:var(--red)">' + esc(cs.when) + ' 差 <b>' + fmtCny(cs.short) + '</b></span>' : '✓ 到年底的钱都够') +
         '　｜　接下来要花 <b>' + fmtCny(poNow + odAll) + '</b>（' + (poNow > 500 ? (d.isDec ? '1 月 PO' : d.po.nextM + ' 月 PO') + ' ' + fmtCny(poNow) + (odAll > 500 ? ' ＋ ' : '') : '') + (odAll > 500 ? '当月到年底的 OD ' + fmtCny(odAll) : '') + '）';
     const moneyBody = parts.ye + parts.cash + parts.year;
@@ -4453,7 +4551,7 @@ function renderBudget() {
   const sum = items.length
     ? (v.pre ? '共 ' + items.length + ' 个预算来源：' + [n(1) ? '<span class="tag t-amber">还没到账 ' + n(1) + '</span>' : '', '<span class="tag t-green">钱到了 ' + n(2) + '</span>', '<span class="tag t-gray">不考核 ' + n(3) + '</span>'].filter(Boolean).join(' ')
       : '共 ' + items.length + ' 个预算来源：' + [n(0) ? '<span class="tag t-red">要处理 ' + n(0) + '</span>' : '', n(1) ? '<span class="tag t-amber">要留意 ' + n(1) + '</span>' : '', '<span class="tag t-green">达标 ' + n(2) + '</span>', '<span class="tag t-gray">不考核 ' + n(3) + '</span>'].filter(Boolean).join(' ')) +
-      '<br><span class="muted">总体执行率</span> <b>' + fmtPct(c.execRate) + '</b>' + (v.pre ? '　<span class="muted">年度还没开始，不做预计</span>' : ' → 预计年底 <b>' + fmtPct(c.forecastRate) + '</b>（加权目标 ' + fmtPct(tgtAll) + '）') + '　｜　规划 ' + fmtCny(c.planCnyTotal) + ' · 已到账 ' + fmtCny(c.availTotal) + (c.earlyTotal > 500 ? '（含去年提前花的 ' + fmtCny(c.earlyTotal) + '）' : '') + (v.pre ? ' · 未到账 ' + fmtCny(c.baUnits.reduce((a, u) => a + u.un, 0)) : '') + ' · 已执行 ' + fmtCny(c.execTotal) + '（IT外包 ' + fmtCny(c.itwExec) + ' · OD ' + fmtCny(c.odExec) + '）· PO 冻结 ' + fmtCny(c.poFrozen) + (c.poExclFrozen > 0.5 ? '（剔除的另冻着 ' + fmtCny(c.poExclFrozen) + '）' : '') + ' · 账户还有 ' + fmtCny(c.remainTotal)
+      '<br><span class="muted">总体执行率</span> <b>' + fmtPct(c.execRate) + '</b>' + (v.pre ? '　<span class="muted">年度还没开始，不做预计</span>' : ' → 预计年底 <b>' + fmtPct(c.forecastRate) + '</b>（加权目标 ' + fmtPct(tgtAll) + '）') + '　｜　规划 ' + fmtCny(c.planCnyTotal) + ' · 已到账 ' + fmtCny(c.availTotal) + (c.earlyTotal > 500 ? '（含去年提前花的 ' + fmtCny(c.earlyTotal) + '）' : '') + (v.pre ? ' · 未到账 ' + fmtCny(c.baUnits.reduce((a, u) => a + u.un, 0)) : '') + ' · 已执行 ' + fmtCny(c.execTotal) + '（IT外包 ' + fmtCny(c.itwExec) + ' · OD ' + fmtCny(c.odExec) + '）· PO 冻结 ' + fmtCny(c.poFrozen) + ((c.poNx && c.poNx.frozen > 500) ? '（含明年的 1 月 PO ' + fmtCny(c.poNx.frozen) + '，不回今年）' : '') + (c.poExclFrozen > 0.5 ? '（剔除的另冻着 ' + fmtCny(c.poExclFrozen) + '）' : '') + ' · 账户还有 ' + fmtCny(c.remainTotal)
     : '';
   const plansOnly = (!c.snap && c.plansY.length)
     ? '<h3 class="sec-title">年初规划<span class="muted">　平台上还没有数据：<b>' + c.plansY.filter(p => !p.dead && wusdOf(p) > 0).length + '</b> 条规划共 <b>' + fmtCny(c.plansY.filter(p => !p.dead && wusdOf(p) > 0).reduce((a, p) => a + wusdOf(p) * 10000 * c.fx, 0)) + '</b> 都还没到账，要去申请；导入后这里按预算来源列出健康度和钱包</span></h3><div class="tbl-wrap"><table class="tbl"><thead><tr><th>规划名称</th><th>IT 预算项</th><th class="num">金额（万美金）</th><th class="num">折合 ¥</th><th class="num">目标</th><th>所属花钱项目</th></tr></thead><tbody>' +
@@ -4489,18 +4587,19 @@ function renderPO() {
   const openPos = all.filter(g => g.status === 'OPEN').sort(byStart);
   const closedPos = all.filter(g => g.status !== 'OPEN').sort(byStart);
   const exclN = c.poExcludedRows.length ? new Set(c.poExcludedRows.map(r => r.poNo)).size : 0;
+  const nxF = (c.poNx && c.poNx.frozen) || 0, nxN = (c.poNx && c.poNx.list.length) || 0;   // 明年的 1 月 PO（用今年的钱提前下的）
   $('#poSub').textContent = '快照 ' + c.po.updatedAt + ' · 未关闭 ' + openPos.length + ' 张（已关闭 ' + closedPos.length + ' 张，折在下面）' + (exclN ? ' · 剔除出决策 ' + exclN + ' 张' : '');
 
   /* ---- PO 台账：一张 PO 一行（可跨多个花钱项目/预算来源），下面列出它涉及的每个钱包 ---- */
   const posHtml = g =>
     '<tr><td><b>' + esc(g.poNo) + '</b>' + (g.resName ? '<div class="muted">' + esc(g.resName) + '</div>' : '') + '</td>' +
-    '<td>' + (g.startDate ? esc(g.startDate) + (g.endDate && g.endDate !== g.startDate ? ' ~ ' + esc(g.endDate) : '') : '<span class="muted" title="费用起始时间缺失，按当月处理">未识别</span>') + '<div class="muted">' + (g.phase === 'past' ? '往月未关闭' : g.phase === 'cur' ? '当月在执行' : '已提前下') + ' · 服务期认作 ' + (g.own.map(mo => mo + ' 月').join('、') || '—') + '</div>' + (g.noEnd ? '<div style="color:var(--amber)" title="没读到费用结束时间（空白、格式认不出、或早于开始时间），服务期是按这张 PO 的月度金额推断的">结束时间未读到</div>' : '') + '</td>' +
+    '<td>' + (g.startDate ? esc(g.startDate) + (g.endDate && g.endDate !== g.startDate ? ' ~ ' + esc(g.endDate) : '') : '<span class="muted" title="费用起始时间缺失，按当月处理">未识别</span>') + '<div class="muted">' + (g.phase === 'past' ? '往月未关闭' : g.phase === 'cur' ? '当月在执行' : g.nx ? '明年的 PO（用今年的钱提前下的，钱不回今年）' : '已提前下') + ' · 服务期认作 ' + (g.own.map(mo => mo + ' 月').join('、') || '—') + '</div>' + (g.noEnd ? '<div style="color:var(--amber)" title="没读到费用结束时间（空白、格式认不出、或早于开始时间），服务期是按这张 PO 的月度金额推断的">结束时间未读到</div>' : '') + '</td>' +
     '<td class="num">' + (g.amount > 0 ? fmtCny(g.amount) : '<span class="muted">—</span>') + '</td>' +
     '<td class="num">' + fmtCny(g.E) + '</td>' +
     '<td class="num"><b>' + fmtCny(g.frozen) + '</b></td>' +
     '<td class="num">' + fmtCny(g.willExec) + '</td>' +
     '<td class="num" style="color:' + (g.refund > 0 ? 'var(--amber)' : 'inherit') + '"><b>' + fmtCny(g.refund) + '</b></td>' +
-    '<td>' + g.detail.map(x => '<div class="wl-line">' + wl(x) + '：冻结 ' + fmtCny(x.frozen) + (x.refund > 0 ? ' → 验收后返还 <b>' + fmtCny(x.refund) + '</b>（退回本预算项）' : (x.frozen > 0 ? '（会执行掉）' : '')) + '</div>').join('') + '</td>' +
+    '<td>' + g.detail.map(x => '<div class="wl-line">' + wl(x) + '：冻结 ' + fmtCny(x.frozen) + (g.nx ? '（明年在那个预算项上执行，不回今年）' : x.refund > 0 ? ' → 验收后返还 <b>' + fmtCny(x.refund) + '</b>（退回本预算项）' : (x.frozen > 0 ? '（会执行掉）' : '')) + '</div>').join('') + '</td>' +
     '<td class="ops"><button class="btn small ghost" data-action="po:exclAdd" data-key="' + esc(g.poNo) + '" title="这张 PO 花的是你的预算（已执行额仍计入执行率），但不属于团队的月度消耗（挂靠、别的用途）：整张剔除，不再参与 PO 台账/在途冻结/预计返还/PO 建议">剔除出决策</button></td></tr>';
   wrap.innerHTML =
     '<table class="tbl"><thead><tr><th>PO</th><th>费用起止</th><th class="num">PO 总额</th><th class="num">已执行</th><th class="num">在途冻结</th><th class="num">其中将执行</th><th class="num">验收后返还</th><th>涉及的钱包（冻结 → 返还到哪）</th><th>操作</th></tr></thead><tbody>' +
@@ -4531,21 +4630,22 @@ function renderPO() {
   const curOver = sum(openPos.filter(g => g.phase !== 'past'), g => g.refund);
   frozenWrap.innerHTML =
     '<div class="stats">' +
-    '<div class="stat"><div class="lab">未关闭 PO</div><div class="val">' + c.openCnt + ' 张</div><div class="sub">已关闭 ' + closedPos.length + ' 张</div></div>' +
+    '<div class="stat"><div class="lab">未关闭 PO</div><div class="val">' + c.openCnt + ' 张</div><div class="sub">已关闭 ' + closedPos.length + ' 张' + (nxF > 500 ? '；另有明年的 1 月 PO ' + nxN + ' 张' : '') + '</div></div>' +
     '<div class="stat"><div class="lab">在途冻结</div><div class="val">' + fmtCny(c.poFrozen) + '</div><div class="sub">PO 总额 − 已执行</div></div>' +
     '<div class="stat"><div class="lab">其中将执行</div><div class="val">' + fmtCny(willExecTotal) + '</div><div class="sub">团队会花掉的</div></div>' +
     '<div class="stat"><div class="lab">验收后返还</div><div class="val c-amber">' + fmtCny(c.poReturn) + '</div><div class="sub">往月 ' + fmtCny(pastRefund) + ' · 当月多下 ' + fmtCny(curOver) + '</div></div>' +
+    (nxF > 500 ? '<div class="stat"><div class="lab">明年的 1 月 PO</div><div class="val">' + fmtCny(nxF) + '</div><div class="sub">' + nxN + ' 张 · 用今年的钱提前下的，明年在那些预算项上执行，不回今年</div></div>' : '') +
     '</div>' +
     (ws.length
       ? '<table class="tbl" style="margin-top:8px"><thead><tr><th>钱包（钱回到这里）</th><th class="num">冻结</th><th class="num">将执行</th><th class="num">验收后返还</th><th>PO</th></tr></thead><tbody>' +
         ws.map(w => '<tr><td>' + wl(w) + '</td><td class="num"><b>' + fmtCny(w.frozen) + '</b></td><td class="num">' + fmtCny(w.willExec) + '</td><td class="num" style="color:var(--amber)"><b>' + fmtCny(w.refund) + '</b></td><td class="muted">' + Array.from(new Set(w.pos)).map(esc).join('、') + '</td></tr>').join('') +
         '</tbody><tfoot><tr><td>合计</td><td class="num">' + fmtCny(sum(ws, w => w.frozen)) + '</td><td class="num">' + fmtCny(sum(ws, w => w.willExec)) + '</td><td class="num">' + fmtCny(sum(ws, w => w.refund)) + '</td><td></td></tr></tfoot></table>'
       : '<div class="empty">没有在途冻结 ✓</div>') +
-    '<details class="fold"><summary>口径说明</summary><div class="muted" style="line-height:1.8;margin-top:4px">PO 金额按 PO 只算一次（一张 PO 可能跨几个花钱项目、几个预算项），月度执行 / 预测按行相加；服务期按费用起止时间判断（如 10-31 ~ 11-30 算 11 月的 PO，覆盖不足 10 天的月份不算）。往月 PO 剩余的钱验收后全部返还；当月在执行的按团队当月需求估，多下约 ' + fmtCny(curOver) + ' 会返还。执行表的「剩余」已经扣掉全部在途预测，所以这笔钱现在不能用。</div></details>';
+    '<details class="fold"><summary>口径说明</summary><div class="muted" style="line-height:1.8;margin-top:4px">PO 金额按 PO 只算一次（一张 PO 可能跨几个花钱项目、几个预算项），月度执行 / 预测按行相加；服务期按费用起止时间判断（如 10-31 ~ 11-30 算 11 月的 PO，覆盖不足 10 天的月份不算）。往月 PO 剩余的钱验收后全部返还；当月在执行的按团队当月需求估，多下约 ' + fmtCny(curOver) + ' 会返还。执行表的「剩余」已经扣掉全部在途预测，所以这笔钱现在不能用。用今年的钱提前下的明年 1 月 PO 不算返还：明年在那些预算项上执行；平台不从今年的「剩余」里扣它，看板把它从今年的可支配里拿掉（各预算项出多少按月度金额拆，今年的台账里没有就用明年台账里同一张 PO 的金额）。</div></details>';
 
   /* ---- 多下率：往月「下了多少（PO 总额）vs 实际执行」，用来看习惯性多下 ---- */
   const issuedM = {};
-  all.forEach(g => { const mo = g.mainM; if (mo && g.amount > 0) issuedM[mo] = (issuedM[mo] || 0) + g.amount; });
+  all.forEach(g => { const mo = g.mainM; if (g.nx) return; if (mo && g.amount > 0) issuedM[mo] = (issuedM[mo] || 0) + g.amount; });   // 明年的 PO 不算在今年任何一个月的「下了多少」里
   const mos = Object.keys(issuedM).map(Number).filter(mo => mo < c.po.asOf).sort((a, b) => b - a).slice(0, 6);
   const pastRows = mos.map(mo => { const iss = issuedM[mo], ex = c.poMonthlyAct[mo] || 0; return { mo, iss, ex, over: iss - ex, rate: iss > 0 ? (iss - ex) / iss : 0 }; });
   const overRows = pastRows.slice();
@@ -4570,6 +4670,7 @@ function recordImportLog(c) {
         const mo = g.mainM;   // PO 的主月（服务期覆盖的第一个月）
         if (mo === L.month && g.amount > 0) over += Math.max(0, g.amount - g.E);
         if (mo === L.month + 1) issuedNext += g.amount;
+        if (g.nx && L.month === 12) issuedNext += g.amount;   // 12 月记的那份：1 月的 PO 明年才在台账里看得到
       });
       L.actual = { exec: c.poMonthlyAct[L.month] || 0, over, issuedNext };
       L.checked = c.snap ? c.snap.date : todayStr();
@@ -4579,7 +4680,7 @@ function recordImportLog(c) {
   if (!d) return;
   logs.push({
     date: c.snap ? c.snap.date : todayStr(), year: c.Y, month: c.curM,
-    advice: { poNeed: d.isDec ? d.jan.toIssue : (d.po ? d.po.toIssue : 0) },
+    advice: { poNeed: d.isDec ? ((d.jan.issued || 0) + d.jan.toIssue) : (d.po ? d.po.toIssue : 0) },
     estimates: { curExec: d.inflight.willExec, curOver: d.inflight.over },
     rollup: { hit: d.hit, assessed: d.assessed, forecastRate: c.forecastRate, weightedTarget: c.weightedTarget }
   });
